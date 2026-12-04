@@ -525,6 +525,24 @@ test('DETAILS renders cleanly through the Plugin Hub converter', async () => {
   assert.doesNotMatch(source, STALE_FAMILY_COUNT, 'family count that goes stale');
 });
 
+// The two documents describe the panel as it is: a reader finds on the screen
+// what they name, and nothing of the panel before 0.7.0 is left in them.
+test('README and DETAILS name the controls the panel paints', async () => {
+  const readme = await readFile(new URL('README.md', PAYLOAD), 'utf8');
+  const details = await readFile(new URL('DETAILS.md', PAYLOAD), 'utf8');
+  // DETAILS may set a control's name in bold; a sentence may start with the verb.
+  const controls = [
+    /On your reader/, /Add a font/, /\bAccessibility\b/, /\bSizes\b/, /[Pp]ress \*{0,2}Install\b/,
+    /[Pp]ress \*{0,2}Use\b/, /[Pp]ress \*{0,2}Replace\b/, /\bRemove\b/, /\bReinstall\b/, /Use another catalogue/,
+  ];
+  for (const [name, text] of [['README', readme], ['DETAILS', details]]) {
+    for (const control of controls) assert.match(text, control, `${name} does not name ${control}`);
+    // 0.6.x had a Preview button on every row and sat under Settings > Fonts.
+    assert.doesNotMatch(text, /\bPreview\b/, `${name} still has the Preview button`);
+    assert.doesNotMatch(text, /Settings > Fonts/, `${name} still sends the reader to Settings > Fonts`);
+  }
+});
+
 test('paints the skeleton and returns before any request is answered', async () => {
   const h = makeHarness();
   h.block = true;
@@ -544,6 +562,57 @@ test('paints the skeleton and returns before any request is answered', async () 
   h.release();
   await settle(h);
   assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+});
+
+test('lists the catalogue with specimens, one page at a time', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  assert.equal(page.getElementById('fx-count').textContent, '49 families');
+  const list = page.getElementById('fx-list').innerHTML;
+  assert.ok(list.includes('id="fx-c-row-Bulk34"'), 'the 40th row is painted');
+  assert.ok(!list.includes('id="fx-c-row-Bulk35"'), 'the 41st waits for the button');
+  assertRow(page, 'fx-c-', 'Lexend', PTS);
+
+  const lexend = rowHtml(list, 'fx-c-row-Lexend');
+  assert.match(lexend, /<img id="fx-c-img-Lexend" alt="" crossorigin="anonymous" width="480" height="800" loading="lazy" decoding="async" src="https:\/\/raw\.githubusercontent\.com\/example\/cp-fonts\/main\/previews\/Lexend-14\.png">/);
+  assert.match(lexend, /<strong>Lexend<\/strong>/);
+  assert.match(lexend, /Lexend, rasterized: a sans made for reading proficiency\./);
+  assert.match(lexend, /OFL/);
+  assert.match(lexend, /regular bold/);
+  assert.match(lexend, /Dyslexia/);
+  assert.doesNotMatch(lexend, /Installs as/);
+  // More's line spells it as the search field does.
+  assert.match(lexend, /Licence: /);
+  assert.doesNotMatch(lexend, /License/);
+  // The sizes summary is filled in from the state (Task 5); one line per size.
+  assert.match(lexend, /<div class="fx-size-list"><label class="fx-size"><input type="checkbox" id="fx-c-size-Lexend-6">6 pt · 40 KB<\/label>/);
+
+  // A family whose title is not its name says which one the reader will list.
+  const mono = rowHtml(list, 'fx-c-row-WPMono');
+  assert.match(mono, /<strong>WP Mono<\/strong>/);
+  assert.match(mono, /Installs as WPMono/);
+
+  // No 14 pt preview, no specimen: its one page is inside More.
+  const superlegible = rowHtml(list, 'fx-c-row-WPSuperlegible');
+  assert.doesNotMatch(superlegible, /fx-specimen/);
+  assert.doesNotMatch(superlegible, /previews\/WPSuperlegible-14\.png/);
+  assert.match(superlegible, /<details class="fx-more" id="fx-c-more-WPSuperlegible"><summary>More<\/summary>/);
+  assert.match(superlegible, /src="https:\/\/raw\.githubusercontent\.com\/example\/cp-fonts\/main\/previews\/WPSuperlegible-6\.png"/);
+
+  // Every size is offered, and the code — not the markup — ticks the Reader set.
+  assert.deepEqual(ticked(page, 'Lexend', PTS), [12, 14, 16, 18]);
+  assert.equal(page.getElementById('fx-c-preset-reader-Lexend').tag, 'button');
+  assert.equal(page.getElementById('fx-c-preset-all-Lexend').tag, 'button');
+
+  assert.match(page.getElementById('fx-more-row').innerHTML, /<button type="button" class="fx-btn fx-more" id="fx-more">Show 40 more<\/button>/);
+  page.getElementById('fx-more').focus();
+  await page.getElementById('fx-more').onclick();
+  assert.equal(page.getElementById('fx-count').textContent, '49 families');
+  assertRow(page, 'fx-c-', 'Bulk43');
+  assert.equal(page.elements.has('fx-more'), false, 'nothing more to show');
+  // The button that was pressed is gone with its row: focus moves on, not to the top of the page.
+  assert.equal(page.focused[page.focused.length - 1], 'fx-c-row-Bulk43');
 });
 
 // A preview page for the fake canvas: paper everywhere but on the rows of
@@ -1800,6 +1869,27 @@ test('keeps the Show 40 more button in place while there is more', async () => {
   assert.equal(page.focused[page.focused.length - 1], 'fx-c-row-Extra36');
 });
 
+test('shows a catalogue error with Retry and keeps the search field', async () => {
+  const h = makeHarness({ fail: { catalog: true, catalogDevice: true } });
+  await open(h);
+  const page = h.page;
+  assert.match(page.getElementById('fx-list').innerHTML, /Couldn't load the catalogue \(catalogue download failed \(502\)\)\./);
+  assert.equal(page.elements.has('fx-retry-catalog'), true);
+  assert.equal(page.getElementById('fx-count').textContent, '');
+  assert.equal(page.getElementById('fx-catalog').open, false);
+  // The rest of the panel is not held up by it.
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+
+  h.fail.catalog = false;
+  h.fail.catalogDevice = false;
+  await page.getElementById('fx-retry-catalog').onclick();
+  await settle(h);
+  assert.equal(page.getElementById('fx-count').textContent, '49 families');
+  page.getElementById('fx-search').value = 'gpl';
+  await page.getElementById('fx-search').oninput.call(page.getElementById('fx-search'));
+  assert.equal(page.getElementById('fx-count').textContent, '1 family');
+});
+
 test('opens the catalogue box after a failure with a custom URL', async () => {
   const custom = RAW + 'catalog/fonts.json';
   const h = makeHarness({ configText: JSON.stringify({ catalogUrl: custom }), fail: { catalog: true, catalogDevice: true } });
@@ -1839,6 +1929,60 @@ test('says so when something goes wrong', async () => {
   gone = true;
   await opening;
   assert.match(h.page.getElementById('fx-summary').textContent, /^Something went wrong \(gone\)\. Reload the page\.$/);
+});
+
+test('saves a custom catalogue URL', async () => {
+  const custom = RAW + 'catalog/fonts.json';
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  assert.equal(page.getElementById('fx-catalog-url').value, DEFAULT_CATALOG_URL);
+  const save = () => page.getElementById('fx-catalog-save').onclick();
+
+  // A URL that is not one is refused without writing.
+  page.getElementById('fx-catalog-url').value = 'not-a-url';
+  await save();
+  assert.equal(h.state.writes.length, 0);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent, 'Catalogue URL must start with http(s)://.');
+
+  // A write the reader refuses is said in the same line.
+  page.getElementById('fx-catalog-url').value = custom;
+  h.fail.write = true;
+  await save();
+  assert.equal(h.state.writes.length, 1);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent, 'Error saving catalogue URL: write failed.');
+
+  // A good one is saved, and the catalogue is loaded from it.
+  const saved = () => {
+    const last = h.state.writes[h.state.writes.length - 1];
+    return [last.path, JSON.parse(last.data).catalogUrl];
+  };
+  h.fail.write = false;
+  await save();
+  await settle(h);
+  assert.deepEqual(saved(), ['/.crosspoint/fonts.json', custom]);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent, '49 families in this catalogue.');
+  assert.equal(page.getElementById('fx-catalog-url').value, custom);
+
+  // An empty field means the default catalogue.
+  page.getElementById('fx-catalog-url').value = '';
+  await save();
+  await settle(h);
+  assert.deepEqual(saved(), ['/.crosspoint/fonts.json', DEFAULT_CATALOG_URL]);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent, '49 families in this catalogue.');
+
+  // One whose catalogue cannot be read: the address is saved all the same, and
+  // the line says which of the two went wrong. The box stays open to change it.
+  page.getElementById('fx-catalog-url').value = custom;
+  h.fail.catalog = true;
+  h.fail.catalogDevice = true;
+  await save();
+  await settle(h);
+  assert.deepEqual(saved(), ['/.crosspoint/fonts.json', custom]);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent,
+    'Address saved, but its catalogue could not be loaded: catalogue download failed (502).');
+  assert.match(page.getElementById('fx-list').innerHTML, /Couldn't load the catalogue \(catalogue download failed \(502\)\)\./);
+  assert.equal(page.getElementById('fx-catalog').open, true);
 });
 
 test('keeps every rule inside the card and off inline styles', async () => {

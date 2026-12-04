@@ -21,6 +21,9 @@ discovers automatically. Everything else here is development material.
 npm test          # plugin behaviour + manifest contract
 ```
 
+The panel's layout and behaviour are verified against CrossNext 2.1.0 and
+CrossPoint `develop` with a static harness outside the repository.
+
 Layout:
 
 ```
