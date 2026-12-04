@@ -637,6 +637,149 @@ function readerRows(page) {
   return [...page.elements.keys()].filter((id) => id.startsWith('fx-r-row-')).map((id) => id.slice('fx-r-row-'.length));
 }
 
+test('shows what is on the reader, with the reading font in words', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // The built-in font first, then what the reader lists, in its order: the
+  // families the catalogue knows, then the ones it does not.
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  assert.equal(page.elements.has('fx-replace-all'), false, 'one family to replace gets its own button, not all of them');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+
+  // The reading font carries the words, where a Use button would be.
+  const lexend = page.getElementById('fx-r-row-Lexend').innerHTML;
+  assert.match(lexend, /<strong>Lexend<\/strong>/);
+  assert.match(lexend, /12 · 14 pt/);
+  assert.match(page.getElementById('fx-r-actions-Lexend').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.elements.has('fx-r-use-Lexend'), false);
+  assert.equal(page.getElementById('fx-r-remove-Lexend').tag, 'button');
+  for (const id of ['fx-r-msgrow-Lexend', 'fx-r-msg-Lexend']) assert.equal(page.elements.has(id), true, id + ' is not painted');
+  assert.equal(page.getElementById('fx-r-msg-Lexend').tag, 'span');
+
+  // The built-in font: no specimen, no sizes, no Remove; the way back to it.
+  const builtin = page.getElementById('fx-r-row-builtin').innerHTML;
+  assert.match(builtin, /<strong>Built-in font<\/strong>/);
+  assert.doesNotMatch(builtin, /<img|pt</);
+  assert.equal(page.getElementById('fx-r-use-builtin').tag, 'button');
+  assert.equal(page.getElementById('fx-r-use-builtin').textContent, 'Use');
+  assert.equal(page.elements.has('fx-r-remove-builtin'), false);
+  for (const id of ['fx-r-msgrow-builtin', 'fx-r-msg-builtin']) assert.equal(page.elements.has(id), true, id + ' is not painted');
+
+  // A catalogue family is shown under its title.
+  assert.match(page.getElementById('fx-r-row-WPCharter').innerHTML, /<strong>Charter \(XCharter\)<\/strong>/);
+  assert.equal(page.getElementById('fx-r-use-WPCharter').textContent, 'Use');
+
+  // A family the catalogue renamed: the new family's title and page, the sizes
+  // it has on the reader, the line that says so, and Replace.
+  const andika = page.getElementById('fx-r-row-Andika').innerHTML;
+  assert.match(andika, /<strong>Cartilla<\/strong>/);
+  assert.match(andika, /src="https:\/\/raw\.githubusercontent\.com\/example\/cp-fonts\/main\/previews\/Cartilla-14\.png"/);
+  assert.match(andika, /6 · 12 · 14 · 16 · 18 pt/);
+  assert.match(andika, /Installed as Andika; the catalogue calls it Cartilla\./);
+  assert.equal(page.getElementById('fx-r-replace-Andika').textContent, 'Replace');
+  assert.equal(page.getElementById('fx-r-remove-Andika').tag, 'button');
+
+  // One the catalogue does not list: its reader name, no page, Remove.
+  const mine = page.getElementById('fx-r-row-MyFont').innerHTML;
+  assert.match(mine, /<strong>MyFont<\/strong>/);
+  assert.match(mine, /14 pt/);
+  assert.doesNotMatch(mine, /<img/);
+  assert.match(mine, /Not in this catalogue\./);
+  assert.equal(page.elements.has('fx-r-replace-MyFont'), false);
+  assert.equal(page.getElementById('fx-r-remove-MyFont').tag, 'button');
+});
+
+test('lists what the catalogue knows before what it does not', async () => {
+  const h = makeHarness();
+  h.state.installedFamilies = [
+    { name: 'Zeta', sizes: [12], files: [] },
+    { name: 'MyFont', sizes: [14], files: [] },
+    { name: 'WPCharter', sizes: [12], files: [] },
+    { name: 'Andika', sizes: [12], files: [] },
+    { name: 'Lexend', sizes: [12], files: [] },
+  ];
+  await open(h);
+  // The catalogue's families (the renamed one among them) come first; each
+  // group keeps the order the reader lists it in.
+  assert.deepEqual(readerRows(h.page), ['builtin', 'WPCharter', 'Andika', 'Lexend', 'Zeta', 'MyFont']);
+});
+
+test('says so when nothing is installed', async () => {
+  const h = makeHarness();
+  h.state.installedFamilies = [];
+  await open(h);
+  const page = h.page;
+  assert.match(page.getElementById('fx-reader').innerHTML, /Nothing installed yet\. Add a font below\./);
+  assert.deepEqual(readerRows(page), []);
+  assert.equal(page.getElementById('fx-summary').textContent, '0 of 128 families in use');
+});
+
+test('maps a family the catalogue renamed to its new name', async () => {
+  const catalog = { ...CATALOG, families: CATALOG.families.map((f) => (f.name === 'Cartilla' ? { ...f, previousNames: ['Andika', 'Lato'] } : f)) };
+  const h = makeHarness({ catalog });
+  h.state.installedFamilies.push({ name: 'Lato', sizes: [12], files: [] });
+  await open(h);
+  const page = h.page;
+  for (const old of ['Andika', 'Lato']) {
+    const row = page.getElementById('fx-r-row-' + old).innerHTML;
+    assert.match(row, new RegExp('Installed as ' + old + '; the catalogue calls it Cartilla\\.'), old);
+    assert.equal(page.getElementById('fx-r-replace-' + old).textContent, 'Replace', old);
+    assert.equal(page.getElementById('fx-r-remove-' + old).tag, 'button', old);
+  }
+  // Two to replace: one button for both, under the section title.
+  assert.equal(page.getElementById('fx-replace-all').textContent, 'Replace all');
+  assert.match(page.getElementById('fx-reader').innerHTML, /^<p class="fx-msgrow"><button[^>]* id="fx-replace-all">Replace all<\/button><\/p>/);
+  assert.equal(page.getElementById('fx-summary').textContent, '5 of 128 families in use');
+});
+
+// The setting names a family. One that is not on the reader (the firmware's
+// own default, "Noto Serif", after a family was removed by hand), an empty
+// value and no such setting all mean the built-in font.
+test('reads the reading font from settings.json', async () => {
+  const reading = async (sdFontFamilyName) => {
+    const h = makeHarness();
+    if (sdFontFamilyName === null) delete h.state.settings.sdFontFamilyName;
+    else h.state.settings.sdFontFamilyName = sdFontFamilyName;
+    await open(h);
+    const page = h.page;
+    const words = (name) => page.getElementById('fx-r-actions-' + name).innerHTML.indexOf('Reading font') >= 0;
+    return [words('builtin'), words('WPCharter'), page.elements.has('fx-r-use-builtin'), page.elements.has('fx-r-use-WPCharter')];
+  };
+  assert.deepEqual(await reading('WPCharter'), [false, true, true, false], 'an installed family');
+  assert.deepEqual(await reading('Noto Serif'), [true, false, false, true], 'a family that is not on the reader');
+  assert.deepEqual(await reading(''), [true, false, false, true], 'empty');
+  assert.deepEqual(await reading(null), [true, false, false, true], 'no such setting');
+});
+
+test('cannot say which font reads without the settings file', async () => {
+  const h = makeHarness({ fail: { settingsFile: true } });
+  await open(h);
+  assert.match(h.page.getElementById('fx-reader').innerHTML, /Couldn't read the reader's fonts\./);
+  h.fail.settingsFile = false;
+  await h.page.getElementById('fx-retry-reader').onclick();
+  assert.deepEqual(readerRows(h.page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  assert.match(h.page.getElementById('fx-r-actions-Lexend').innerHTML, /Reading font/);
+});
+
+test('summarises families in use and warns near the limit', async () => {
+  const summaryOf = async (count, maxFamilies) => {
+    const h = makeHarness({ maxFamilies });
+    h.state.installedFamilies = Array.from({ length: count }, (_, i) => ({ name: 'Family' + String(i + 1).padStart(3, '0'), sizes: [12], files: [] }));
+    await open(h);
+    return h.page.getElementById('fx-summary').textContent;
+  };
+  assert.equal(await summaryOf(3, 128), '3 of 128 families in use');
+  assert.equal(await summaryOf(119, 128), '119 of 128 families in use', 'nine left: nothing to warn about');
+  assert.equal(await summaryOf(120, 128), '120 of 128 families in use. 8 families left.');
+  assert.equal(await summaryOf(127, 128), '127 of 128 families in use. 1 family left.');
+  assert.equal(await summaryOf(128, 128), '128 of 128 families in use. The limit is reached: remove a family first.');
+  assert.equal(await summaryOf(130, 128), '130 of 128 families in use. The limit is reached: remove a family first.');
+  // A reader that reports no limit.
+  assert.equal(await summaryOf(4, 0), '4 families installed');
+  assert.equal(await summaryOf(1, 0), '1 family installed');
+});
+
 // The sizes box of a catalogue row: what is ticked, its summary, its primary
 // button, and what ticking a box does.
 const boxIs = (page, name, pt) => page.getElementById('fx-c-size-' + name + '-' + pt).checked;
@@ -730,6 +873,19 @@ test('uses a custom catalogue URL saved in /.crosspoint/fonts.json', async () =>
   // configuration was read.
   assert.deepEqual(h.state.requests.filter((u) => /\/catalog\/fonts\.json$/.test(u)), [custom]);
   assert.ok(h.state.requests.indexOf('/download?path=%2F.crosspoint%2Ffonts.json') < h.state.requests.indexOf(custom));
+});
+
+test('says so when something goes wrong', async () => {
+  // A page that loses an element the panel reaches for, as a host painting
+  // over it would: whatever is thrown, the panel says so in its summary.
+  const h = makeHarness();
+  const byId = h.page.getElementById;
+  let gone = false;
+  h.page.getElementById = (id) => { if (gone && id === 'fx-reader') throw new Error('gone'); return byId(id); };
+  const opening = open(h);
+  gone = true;
+  await opening;
+  assert.match(h.page.getElementById('fx-summary').textContent, /^Something went wrong \(gone\)\. Reload the page\.$/);
 });
 
 test('keeps every rule inside the card and off inline styles', async () => {

@@ -19,6 +19,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   const FONTS_DIR = '/.fonts';
   const SETTINGS_PATH = '/.crosspoint/settings.json';
   const PAGE_SIZE = 40;
+  // From this many families left, the summary line counts them.
+  const NEAR_LIMIT = 8;
   // The chips, in the order they are painted: the key, its label, and whether
   // it is always painted.
   const CHIPS = [
@@ -34,6 +36,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   let installed = new Map();  // family name -> Set(sizes) present on the reader
   let maxFamilies = 0;
   let readerState = 'loading';
+  let readingFont = '';      // the reader's family name; '' is the built-in font
   let query = '';
   let chip = 'all';
   let chips = ['all'];
@@ -115,6 +118,11 @@ CrossPoint.registerPlugin(async (container, api) => {
     grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
     column-gap: var(--fx-s4);
   }
+}
+/* A row without a specimen: the built-in font, a family the catalogue does
+   not list. */
+#plugin-fonts .fx-row-plain {
+  grid-template-columns: minmax(0, 1fr);
 }
 #plugin-fonts .fx-specimen {
   position: relative;
@@ -216,6 +224,14 @@ CrossPoint.registerPlugin(async (container, api) => {
   align-items: center;
   gap: var(--fx-s2);
   margin-top: var(--fx-s3);
+}
+/* The words that stand where the row's Use button would be. */
+#plugin-fonts .fx-reading {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 var(--fx-s1);
+  font-weight: 600;
 }
 #plugin-fonts .fx-btn {
   -webkit-appearance: none;
@@ -503,6 +519,11 @@ CrossPoint.registerPlugin(async (container, api) => {
     return families().find((f) => f.name === name) || null;
   }
 
+  // The catalogue family that carries a reader name as one of its former names.
+  function replacementFor(oldName) {
+    return families().find((f) => (f.previousNames || []).indexOf(oldName) >= 0) || null;
+  }
+
   // "Dyslexia · Low vision", from the catalogue's own tags.
   function tagWords(fam) {
     return (fam.tags || []).map((t) => t.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase())).join(' · ');
@@ -681,14 +702,102 @@ CrossPoint.registerPlugin(async (container, api) => {
   // --- the header ----------------------------------------------------------
   function renderSummary() {
     if (readerState === 'loading') return;
+    const summary = el('fx-summary');
+    // The section itself says why, and offers the retry.
     if (readerState === 'error') {
-      el('fx-summary').textContent = "Couldn't read the reader's fonts.";
+      summary.textContent = '';
       return;
     }
     const n = installed.size;
-    el('fx-summary').textContent = maxFamilies
+    const left = maxFamilies - n;
+    let text = maxFamilies
       ? n + ' of ' + maxFamilies + ' families in use'
       : n + (n === 1 ? ' family' : ' families') + ' installed';
+    if (maxFamilies && left <= 0) text += '. The limit is reached: remove a family first.';
+    else if (maxFamilies && left <= NEAR_LIMIT) text += '. ' + left + (left === 1 ? ' family left.' : ' families left.');
+    summary.textContent = text;
+  }
+
+  // --- on your reader ------------------------------------------------------
+  // The message line under a row's actions, of either section: `prefix` is
+  // `fx-c-` or `fx-r-`.
+  function msgRowHtml(prefix, name) {
+    return '<p class="fx-msgrow" id="' + prefix + 'msgrow-' + name + '">' +
+      '<span class="fx-msg" id="' + prefix + 'msg-' + name + '" role="status"></span></p>';
+  }
+
+  // What a row offers: the words when it is the reading font, Use otherwise;
+  // Replace for a family the catalogue renamed; Remove for every family, never
+  // for the built-in font. The buttons are bound by later steps.
+  function readerActionsInner(name, renamed) {
+    const isReading = name === 'builtin' ? readingFont === '' : readingFont === name;
+    let html = isReading
+      ? '<span class="fx-reading">Reading font</span>'
+      : '<button type="button" class="fx-btn" id="fx-r-use-' + escapeHtml(name) + '">Use</button>';
+    if (renamed) html += '<button type="button" class="fx-btn" id="fx-r-replace-' + escapeHtml(name) + '">Replace</button>';
+    if (name !== 'builtin') {
+      html += '<button type="button" class="fx-btn fx-btn-danger" id="fx-r-remove-' + escapeHtml(name) + '">Remove</button>';
+    }
+    return html;
+  }
+
+  // A row of "On your reader", inside its row: what the family is shown as
+  // (the catalogue family of its name, or the one that renamed it), the sizes
+  // it has, what it offers and its message line.
+  function readerRowInner(name) {
+    const id = escapeHtml(name);
+    const fam = byName(name);
+    const renamed = fam ? null : replacementFor(name);
+    const shown = fam || renamed;
+    if (name === 'builtin') {
+      return '<div class="fx-body"><p class="fx-text fx-title"><strong>Built-in font</strong></p>' +
+        '<div class="fx-actions" id="fx-r-actions-builtin">' + readerActionsInner(name, false) + '</div>' +
+        msgRowHtml('fx-r-', 'builtin') + '</div>';
+    }
+    return (shown ? specimenHtml(shown, 'fx-r-img-' + id) : '') +
+      '<div class="fx-body">' +
+      '<p class="fx-text fx-title"><strong>' + escapeHtml(shown ? (shown.title || shown.name) : name) + '</strong></p>' +
+      (renamed
+        ? '<p class="fx-text fx-hint">Installed as ' + id + '; the catalogue calls it ' +
+          escapeHtml(renamed.title || renamed.name) + '.</p>'
+        : '') +
+      (shown ? '' : '<p class="fx-text fx-hint">Not in this catalogue.</p>') +
+      '<p class="fx-text fx-hint">' + sizesText(installed.get(name) || new Set()) + '</p>' +
+      '<div class="fx-actions" id="fx-r-actions-' + id + '">' + readerActionsInner(name, !!renamed) + '</div>' +
+      msgRowHtml('fx-r-', id) +
+      '</div>';
+  }
+
+  function renderReader() {
+    if (readerState === 'loading') return;
+    const box = el('fx-reader');
+    if (readerState === 'error') {
+      box.innerHTML = '<div class="fx-msgrow"><p class="fx-text">Couldn\'t read the reader\'s fonts.</p>' +
+        '<button type="button" class="fx-btn" id="fx-retry-reader">Retry</button></div>';
+      el('fx-retry-reader').onclick = bootReader;
+      return;
+    }
+    const names = Array.from(installed.keys());
+    if (!names.length) {
+      box.innerHTML = '<p class="fx-text">Nothing installed yet. Add a font below.</p>';
+      return;
+    }
+    // Catalogue families first, then the ones the catalogue does not list, each
+    // in the reader's own order.
+    const shownAs = (name) => byName(name) || replacementFor(name);
+    const known = names.filter((name) => shownAs(name));
+    const unknown = names.filter((name) => !shownAs(name));
+    const toReplace = known.filter((name) => !byName(name));
+    box.innerHTML =
+      (toReplace.length >= 2
+        ? '<p class="fx-msgrow"><button type="button" class="fx-btn" id="fx-replace-all">Replace all</button></p>'
+        : '') +
+      '<div class="fx-row fx-row-plain" id="fx-r-row-builtin" tabindex="-1">' + readerRowInner('builtin') + '</div>' +
+      known.map((name) => '<div class="fx-row" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('') +
+      unknown.map((name) => '<div class="fx-row fx-row-plain" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('');
+    for (const name of known) {
+      if (specimenOf(shownAs(name))) loadSpecimen(el('fx-r-img-' + name));
+    }
   }
 
   // --- the chips -----------------------------------------------------------
@@ -759,7 +868,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   function specimenHtml(fam, id) {
-    const page = specimenOf(fam);
+    const page = fam ? specimenOf(fam) : null;
     if (!page) return '';
     return '<div class="fx-specimen"><img id="' + id + '" alt="" crossorigin="anonymous" width="480" height="800" ' +
       'loading="lazy" decoding="async" src="' + escapeHtml(((catalog && catalog.rawBase) || '') + page.path) + '"></div>';
@@ -852,7 +961,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         '<button type="button" class="fx-btn fx-btn-primary" id="' + id('install') + '">Install</button>' +
         '<button type="button" class="fx-btn fx-btn-danger" id="' + id('remove') + '">Remove</button>' +
       '</div>' +
-      '<p class="fx-msgrow" id="' + id('msgrow') + '"><span class="fx-msg" id="' + id('msg') + '" role="status"></span></p>' +
+      msgRowHtml('fx-c-', name) +
       '<details class="fx-sizes"><summary>Sizes · <span id="' + id('sizesum') + '">' +
         sizesText(new Set(sizes)) + ' · ' + sizeText(sizes.reduce((n, pt) => n + fileSize(fam, pt), 0)) +
       '</span></summary>' +
@@ -1001,11 +1110,16 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function bootReader() {
     try {
       await loadInstalled();
+      const settings = await readSettings();
+      // The setting names a family; one that is not there means the built-in.
+      const name = settings.sdFontFamilyName || '';
+      readingFont = installed.has(name) ? name : '';
       readerState = 'ok';
     } catch (e) {
       readerState = 'error';
     }
     renderSummary();
+    renderReader();
     renderChips();
     renderList();
   }
@@ -1022,6 +1136,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     renderCatalogBox(catalogState === 'error');
     renderChips();
     renderSummary();
+    // A family the catalogue renamed reads as such only once it is in.
+    renderReader();
     renderList();
   }
 
