@@ -1380,6 +1380,148 @@ const atTheLimit = (h) => {
     Array.from({ length: 124 }, (_, i) => ({ name: 'Family' + String(i + 1).padStart(3, '0'), sizes: [12], files: [] })));
 };
 
+test('replaces a renamed family, new one first', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  // The new family's files, then the old one goes.
+  assert.deepEqual(h.state.order, [
+    'mkdir .fonts', 'mkdir Cartilla',
+    'download Cartilla_12.cpfont', 'download Cartilla_14.cpfont', 'download Cartilla_16.cpfont', 'download Cartilla_18.cpfont',
+    'delete Andika',
+  ]);
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  // The old family's row is a line where its row was; the new family has a row.
+  assert.match(page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.match(page.getElementById('fx-r-row-Andika').innerHTML,
+    /^<div class="fx-body"><p class="fx-msgrow" id="fx-r-msgrow-Andika"><span class="fx-msg" id="fx-r-msg-Andika" role="status"><\/span><span class="fx-ops" id="fx-r-ops-Andika"><\/span><\/p><\/div>$/);
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(page.elements.has('fx-r-replace-Andika'), false);
+  assert.equal(page.elements.has('fx-r-actions-Andika'), false);
+  assert.equal(page.elements.has('fx-r-sizes-Andika'), false);
+  assert.deepEqual(buttonsIn(page, 'fx-r-', 'Andika'), []);
+  assert.equal(page.getElementById('fx-r-row-Cartilla').tag, 'div');
+  assert.doesNotMatch(page.getElementById('fx-r-row-Cartilla').className, /fx-gone/);
+  assert.equal(page.getElementById('fx-r-sizes-Cartilla').textContent, '12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-r-use-Cartilla').tag, 'button');
+  assert.equal(page.getElementById('fx-r-remove-Cartilla').tag, 'button');
+  assert.doesNotMatch(page.getElementById('fx-r-row-Cartilla').innerHTML, /catalogue calls it/);
+  assert.equal(page.getElementById('fx-c-state-Cartilla').textContent, 'Installed: 12 · 14 · 16 · 18 pt');
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'Cartilla', 'MyFont']);
+  assert.equal(h.state.installedFamilies.some((f) => f.name === 'Andika'), false);
+  assert.equal(page.elements.has('fx-replace-all'), false);
+});
+
+test('replaces the reading font and keeps the old one when the switch needs a restart', async () => {
+  const h = makeHarness();
+  h.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  await open(h);
+  const page = h.page;
+  h.fail.settingsGet = true;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  // The new family is in; the old one stays until the reader has taken the switch.
+  assert.deepEqual(h.state.deletes, []);
+  assert.equal(h.state.writes.length, 1);
+  assert.deepEqual(JSON.parse(h.state.writes[0].data), { fontPointSize: 12, sdFontFamilyName: 'Cartilla' });
+  assert.equal(saidIn(page, 'Andika'), 'Cartilla will be the reading font after a restart. Andika is still installed.');
+  assert.equal(page.getElementById('fx-r-replace-Andika').tag, 'button');
+  assert.equal(page.getElementById('fx-r-remove-Andika').tag, 'button');
+  assert.equal(page.getElementById('fx-r-sizes-Andika').textContent, '6 · 12 · 14 · 16 · 18 pt');
+  assert.doesNotMatch(page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.match(page.getElementById('fx-r-actions-Cartilla').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.getElementById('fx-summary').textContent, '5 of 128 families in use');
+  assert.equal(page.getElementById('fx-c-state-Cartilla').textContent, 'Reading font');
+  // Pressed again, with the new family in: the old one goes, nothing is
+  // brought in again.
+  const brought = h.state.downloads.length;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(h.state.downloads.length, brought);
+  assert.deepEqual(h.state.deletes, ['Andika']);
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.match(page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+
+  // With the switch applying at once, the old family goes.
+  const g = makeHarness();
+  g.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  await open(g);
+  await g.page.getElementById('fx-r-replace-Andika').onclick();
+  // One get, then the position Cartilla had once it was in: after the four
+  // families the reader listed before.
+  assert.deepEqual(g.state.settingsCalls, [{ method: 'GET' }, { method: 'POST', body: { fontFamily: 5 } }]);
+  assert.equal(g.state.writes.length, 0, 'the file is not written');
+  assert.equal(g.state.settings.sdFontFamilyName, 'Cartilla');
+  // Switched to before the old one goes.
+  assert.equal(g.state.order[g.state.order.length - 2], 'post settings');
+  assert.equal(g.state.order[g.state.order.length - 1], 'delete Andika');
+  assert.deepEqual(g.state.deletes, ['Andika']);
+  assert.equal(saidIn(g.page, 'Andika'), 'Replaced Andika with Cartilla. It is now your reading font.');
+  assert.match(g.page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.match(g.page.getElementById('fx-r-actions-Cartilla').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(g.page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  // The family that read before the old one offers Use again.
+  assert.equal(g.page.getElementById('fx-r-use-Lexend').tag, 'button');
+
+  // The "Use this font" an install left on the new family's catalogue row
+  // goes with the switch.
+  const k = makeHarness();
+  k.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  await open(k);
+  await k.page.getElementById('fx-c-install-Cartilla').onclick();
+  assert.equal(k.page.getElementById('fx-c-do-Cartilla-use').tag, 'button');
+  await k.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(k.page, 'Andika'), 'Replaced Andika with Cartilla. It is now your reading font.');
+  assert.equal(k.page.elements.has('fx-c-do-Cartilla-use'), false);
+  assert.match(msgOf(k.page, 'Cartilla'), /^Installed in \d+ s\.$/);
+});
+
+test('replaces at the family limit, old one first, with Retry on failure', async () => {
+  const h = makeHarness();
+  atTheLimit(h);
+  h.fail.downloadFile = /Cartilla_12\.cpfont$/;
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  // A place opens first; the failed install takes its folder back.
+  assert.deepEqual(h.state.order.slice(0, 4), [
+    'delete Andika', 'mkdir .fonts', 'mkdir Cartilla', 'download Cartilla_12.cpfont',
+  ]);
+  assert.equal(saidIn(page, 'Andika'), 'Andika was removed, but Cartilla did not install: Couldn\'t download Cartilla_12.cpfont (HTTP 502).');
+  assert.equal(page.getElementById('fx-r-do-Andika-retry').textContent, 'Retry');
+  assert.match(page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.equal(page.elements.has('fx-r-row-Cartilla'), false);
+  assert.equal(page.getElementById('fx-summary').textContent, '127 of 128 families in use. 1 family left.');
+  assert.deepEqual(h.state.deletes, ['Andika', 'Cartilla']);
+  // The retry brings the new family in; the old one is not removed twice.
+  h.fail.downloadFile = null;
+  await page.getElementById('fx-r-do-Andika-retry').onclick();
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(page.elements.has('fx-r-do-Andika-retry'), false);
+  assert.deepEqual(h.state.deletes, ['Andika', 'Cartilla'], 'nothing is removed again');
+  assert.equal(page.getElementById('fx-r-row-Cartilla').tag, 'div');
+  assert.equal(page.getElementById('fx-summary').textContent, '128 of 128 families in use. The limit is reached: remove a family first.');
+});
+
+test('replaces every renamed family at once', async () => {
+  const catalog = { ...CATALOG, families: CATALOG.families.map((f) => (f.name === 'Cartilla' ? { ...f, previousNames: ['Andika', 'Lato'] } : f)) };
+  const h = makeHarness({ catalog });
+  h.state.installedFamilies.push({ name: 'Lato', sizes: [12], files: [] });
+  await open(h);
+  const page = h.page;
+  const all = page.getElementById('fx-replace-all');
+  page.activeElement = all;
+  all.matches = () => true;
+  await all.onclick();
+  assert.equal(page.elements.has('fx-replace-all'), false);
+  assert.deepEqual(h.state.deletes, ['Andika', 'Lato']);
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(saidIn(page, 'Lato'), 'Replaced Lato with Cartilla.');
+  assert.equal(page.getElementById('fx-r-row-Cartilla').tag, 'div');
+  assert.equal(page.focused[page.focused.length - 1], 'fx-reader');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+});
+
 // A catalogue in which Cartilla replaced three families.
 const renamedThree = () => renamedBy('Andika', 'Lato', 'Lato2');
 // ... or four.
@@ -1402,6 +1544,241 @@ async function held(h) {
 }
 // The files asked for, once each.
 const filesAsked = (h) => h.state.downloads.map((d) => d.dest.split('/').pop()).filter((f, i, all) => all.indexOf(f) === i);
+
+test('says what failed on the way to a replace, and finishes when pressed again', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // The new family does not come: the old one is as it was.
+  h.fail.downloadFile = /Cartilla_14\.cpfont$/;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  assert.deepEqual(h.state.deletes, ['Cartilla'], 'the failed install takes its folder back');
+  assert.equal(saidIn(page, 'Andika'), 'Couldn\'t download Cartilla_14.cpfont (HTTP 502). Nothing was installed. Andika is still installed.');
+  assert.equal(page.getElementById('fx-r-do-Andika-retry').textContent, 'Retry');
+  assert.doesNotMatch(page.getElementById('fx-r-row-Andika').className, /fx-gone/);
+  assert.equal(page.getElementById('fx-r-replace-Andika').disabled, false);
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  // The new family is in, and the old one will not go.
+  h.fail.downloadFile = null;
+  h.fail.delete = true;
+  await page.getElementById('fx-r-do-Andika-retry').onclick();
+  assert.equal(saidIn(page, 'Andika'), 'Couldn\'t remove Andika (delete failed (500)).');
+  assert.equal(page.elements.has('fx-r-do-Andika-retry'), false);
+  assert.equal(page.getElementById('fx-r-row-Cartilla').tag, 'div');
+  assert.equal(page.getElementById('fx-c-state-Cartilla').textContent, 'Installed: 12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-summary').textContent, '5 of 128 families in use');
+  // The row's Replace is the way to finish.
+  h.fail.delete = false;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+});
+
+test('replaces the reading font at the family limit', async () => {
+  const h = makeHarness({ fail: { settingsGet: true } });
+  h.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  atTheLimit(h);
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  // Gone first, for the new family has no place otherwise.
+  assert.equal(h.state.order[0], 'delete Andika');
+  assert.equal(h.state.writes.length, 1);
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla. It will be your reading font after a restart.');
+  assert.match(page.getElementById('fx-r-actions-Cartilla').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.getElementById('fx-r-use-builtin').tag, 'button');
+  assert.equal(page.getElementById('fx-summary').textContent, '128 of 128 families in use. The limit is reached: remove a family first.');
+  // With the switch applying at once, the old one is gone and the new one reads.
+  const g = makeHarness();
+  g.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  atTheLimit(g);
+  await open(g);
+  await g.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(g.state.order[0], 'delete Andika');
+  assert.equal(g.state.order[g.state.order.length - 1], 'post settings', 'the switch is the last thing asked');
+  assert.equal(saidIn(g.page, 'Andika'), 'Replaced Andika with Cartilla. It is now your reading font.');
+  assert.equal(g.state.writes.length, 0);
+  assert.equal(g.state.settings.sdFontFamilyName, 'Cartilla');
+
+  // The old one gone, the new one not coming: the retry remembers that the
+  // switch is owed, and the built-in font reads meanwhile.
+  const k = makeHarness({ fail: { settingsGet: true, downloadFile: /Cartilla_12\.cpfont$/ } });
+  k.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  atTheLimit(k);
+  await open(k);
+  const other = k.page;
+  await other.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(other, 'Andika'), 'Andika was removed, but Cartilla did not install: Couldn\'t download Cartilla_12.cpfont (HTTP 502).');
+  assert.equal(other.getElementById('fx-r-do-Andika-retry').textContent, 'Retry');
+  assert.equal(other.getElementById('fx-c-state-Cartilla').textContent, '');
+  k.fail.downloadFile = null;
+  await other.getElementById('fx-r-do-Andika-retry').onclick();
+  assert.equal(saidIn(other, 'Andika'), 'Replaced Andika with Cartilla. It will be your reading font after a restart.');
+  assert.equal(k.state.writes.length, 1);
+  assert.deepEqual(JSON.parse(k.state.writes[0].data), { fontPointSize: 12, sdFontFamilyName: 'Cartilla' });
+
+  // In, gone, and the setting will not take: said so, and Retry is the switch.
+  const m = makeHarness({ fail: { settingsGet: true, write: true } });
+  m.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  atTheLimit(m);
+  await open(m);
+  await m.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(m.page, 'Andika'), 'Replaced Andika with Cartilla. Couldn\'t set the reading font (write failed).');
+  assert.equal(m.page.getElementById('fx-r-do-Andika-retry').textContent, 'Retry');
+  assert.match(m.page.getElementById('fx-r-actions-builtin').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.match(m.page.getElementById('fx-r-actions-Cartilla').innerHTML, /^<button[^>]* id="fx-r-use-Cartilla"/);
+  m.fail.write = false;
+  await m.page.getElementById('fx-r-do-Andika-retry').onclick();
+  assert.equal(saidIn(m.page, 'Andika'), 'Replaced Andika with Cartilla. It will be your reading font after a restart.');
+  assert.deepEqual(m.state.deletes, ['Andika'], 'nothing is removed again');
+});
+
+test('says so when the reader could not be told, or the setting written', async () => {
+  // The reader lists the new family only after a restart.
+  const h = makeHarness({ fail: { upload: true } });
+  await open(h);
+  await h.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(h.page, 'Andika'), 'Replaced Andika with Cartilla. Restart the reader to see it.');
+  // The reading font, and the file will not take either: the old one stays, and reads.
+  const g = makeHarness({ fail: { settingsGet: true, write: true } });
+  g.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Andika' };
+  await open(g);
+  await g.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.equal(saidIn(g.page, 'Andika'), 'Couldn\'t set the reading font (write failed). Andika is still installed.');
+  assert.equal(g.page.getElementById('fx-r-do-Andika-retry').textContent, 'Retry');
+  assert.deepEqual(g.state.deletes, []);
+  assert.match(g.page.getElementById('fx-r-actions-Andika').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(g.page.getElementById('fx-r-use-Cartilla').tag, 'button');
+  // Retry: nothing is brought in again; the file takes.
+  g.fail.write = false;
+  await g.page.getElementById('fx-r-do-Andika-retry').onclick();
+  assert.deepEqual(filesAsked(g), ['Cartilla_12.cpfont', 'Cartilla_14.cpfont', 'Cartilla_16.cpfont', 'Cartilla_18.cpfont']);
+  assert.equal(saidIn(g.page, 'Andika'), 'Cartilla will be the reading font after a restart. Andika is still installed.');
+});
+
+test('brings only the sizes the new family lacks, or the ones chosen for it', async () => {
+  const h = makeHarness();
+  h.state.installedFamilies.push({ name: 'Cartilla', sizes: [12], files: [] });
+  await open(h);
+  await h.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.deepEqual(filesAsked(h), ['Cartilla_14.cpfont', 'Cartilla_16.cpfont', 'Cartilla_18.cpfont']);
+  assert.equal(h.page.getElementById('fx-r-sizes-Cartilla').textContent, '12 · 14 · 16 · 18 pt');
+  assert.equal(saidIn(h.page, 'Andika'), 'Replaced Andika with Cartilla.');
+  // Chosen on the catalogue's row: all of it.
+  const g = makeHarness();
+  await open(g);
+  await g.page.getElementById('fx-c-preset-all-Cartilla').onclick();
+  await g.page.getElementById('fx-r-replace-Andika').onclick();
+  assert.deepEqual(filesAsked(g), ['Cartilla_6.cpfont', 'Cartilla_12.cpfont', 'Cartilla_14.cpfont', 'Cartilla_16.cpfont', 'Cartilla_18.cpfont']);
+  assert.equal(g.page.getElementById('fx-r-sizes-Cartilla').textContent, '6 · 12 · 14 · 16 · 18 pt');
+});
+
+test('goes on replacing the others when one will not go', async () => {
+  const h = makeHarness({ catalog: renamedThree() });
+  withLatos(h);
+  await open(h);
+  const page = h.page;
+  // The second will not go: the third is replaced all the same.
+  h.fail.delete = /Lato$/;
+  await page.getElementById('fx-replace-all').onclick();
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(saidIn(page, 'Lato'), 'Couldn\'t remove Lato (delete failed (500)).');
+  assert.equal(saidIn(page, 'Lato2'), 'Replaced Lato2 with Cartilla.');
+  assert.deepEqual(h.state.deletes, ['Andika', 'Lato', 'Lato2']);
+  // One is left: no button for a single family, its own Replace does.
+  assert.equal(page.elements.has('fx-replace-all'), false);
+  assert.equal(page.getElementById('fx-r-replace-Lato').tag, 'button');
+  h.fail.delete = null;
+  await page.getElementById('fx-r-replace-Lato').onclick();
+  assert.equal(saidIn(page, 'Lato'), 'Replaced Lato with Cartilla.');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+
+  // Two are left: the button stays, to be pressed again.
+  const g = makeHarness({ catalog: renamedThree() });
+  withLatos(g);
+  await open(g);
+  g.fail.delete = /Lato/;
+  await g.page.getElementById('fx-replace-all').onclick();
+  assert.equal(saidIn(g.page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(saidIn(g.page, 'Lato'), 'Couldn\'t remove Lato (delete failed (500)).');
+  assert.equal(saidIn(g.page, 'Lato2'), 'Couldn\'t remove Lato2 (delete failed (500)).');
+  assert.equal(g.page.getElementById('fx-replace-all').disabled, false);
+  g.fail.delete = null;
+  await g.page.getElementById('fx-replace-all').onclick();
+  assert.equal(saidIn(g.page, 'Lato'), 'Replaced Lato with Cartilla.');
+  assert.equal(saidIn(g.page, 'Lato2'), 'Replaced Lato2 with Cartilla.');
+  assert.equal(g.page.elements.has('fx-replace-all'), false);
+});
+
+test('keeps the keyboard, and the button, through a replace', async () => {
+  const h = makeHarness({ catalog: renamedThree() });
+  withLatos(h);
+  await open(h);
+  const page = h.page;
+  // One family, from the keyboard: its row holds the focus while its buttons
+  // are disabled, and its line has it after.
+  const replace = page.getElementById('fx-r-replace-Andika');
+  page.activeElement = replace;
+  replace.matches = () => true;
+  h.blockSd = true;
+  const replacing = replace.onclick();
+  await settle(h);
+  assert.equal(saidIn(page, 'Andika'), 'Downloading 1 of 4 · 0 B of 560 KB');
+  assert.equal(page.focused[page.focused.length - 1], 'fx-r-row-Andika');
+  assert.equal(page.getElementById('fx-r-replace-Andika').disabled, true);
+  assert.equal(page.getElementById('fx-r-remove-Andika').disabled, true);
+  assert.equal(page.getElementById('fx-r-use-Andika').disabled, true);
+  assert.equal(page.getElementById('fx-c-install-Cartilla').disabled, true);
+  // The other families it replaces wait with it; a press starts nothing.
+  assert.equal(page.getElementById('fx-r-replace-Lato').disabled, true);
+  assert.equal(page.getElementById('fx-r-use-Lato').disabled, false);
+  const asked = h.state.downloads.length;
+  const second = page.getElementById('fx-r-replace-Lato').onclick();
+  await settle(h);
+  assert.equal(h.state.downloads.length, asked, 'a press starts nothing');
+  h.releaseSd();
+  await replacing;
+  await second;
+  assert.equal(saidIn(page, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(page.focused[page.focused.length - 1], 'fx-r-row-Andika');
+  assert.equal(page.getElementById('fx-c-remove-Cartilla').disabled, false);
+  assert.equal(page.getElementById('fx-r-replace-Lato').disabled, false);
+  assert.equal(saidIn(page, 'Lato'), '');
+  // The section takes the focus, as a row does.
+  assert.match(page.container.innerHTML, /<div id="fx-reader" tabindex="-1">/);
+
+  // All of them: the focus waits on the section, the button is disabled while
+  // it runs and a second press does nothing.
+  const g = makeHarness({ catalog: renamedFour() });
+  withLatos(g, ['Lato', 'Lato2', 'Lato3']);
+  await open(g);
+  const other = g.page;
+  const all = other.getElementById('fx-replace-all');
+  other.activeElement = all;
+  all.matches = () => true;
+  // The second family's removal is held: the first is done by then.
+  g.hold = (url, options) => url.startsWith('/api/fonts/delete') && /"Lato2?"/.test(options.body);
+  const everything = all.onclick();
+  await held(g);
+  assert.equal(saidIn(other, 'Andika'), 'Replaced Andika with Cartilla.');
+  assert.equal(other.focused[other.focused.length - 1], 'fx-reader');
+  assert.equal(other.getElementById('fx-replace-all').disabled, true);
+  await other.getElementById('fx-replace-all').onclick();
+  assert.equal(g.waiters.length, 1, 'a second press starts nothing');
+  // Through the second family: the run is not over, and the button says so.
+  g.waiters.shift()();
+  await held(g);
+  assert.equal(saidIn(other, 'Lato'), 'Replaced Lato with Cartilla.');
+  assert.equal(other.getElementById('fx-replace-all').disabled, true);
+  g.hold = null;
+  g.release();
+  await everything;
+  assert.equal(other.elements.has('fx-replace-all'), false);
+  assert.equal(other.focused[other.focused.length - 1], 'fx-reader');
+  for (const name of ['Lato', 'Lato2', 'Lato3']) {
+    assert.equal(saidIn(other, name), 'Replaced ' + name + ' with Cartilla.');
+  }
+});
 
 test('keeps the Show 40 more button in place while there is more', async () => {
   const extra = Array.from({ length: 36 }, (_, i) => fam('Extra' + (i + 1)));
