@@ -57,6 +57,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   let linesPainted = new Set(); // those that are the line of a family taken off
   let readerSignature = '';    // what those rows were painted from
   let order = [];              // every family the reader listed, in its order, taken-off ones included
+  let replacing = false;       // Replace all is running
+  let replaceAllButton = null; // that button, while it is on the page
   // The buttons a message line can offer.
   const OPS = { use: 'Use this font', retry: 'Retry', reinstall: 'Reinstall', confirm: 'Remove anyway', keep: 'Keep' };
 
@@ -127,7 +129,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   padding-top: var(--fx-s2);
   border-top: 0;
 }
-#plugin-fonts .fx-row:focus-visible {
+#plugin-fonts .fx-row:focus-visible,
+#plugin-fonts #fx-reader:focus-visible {
   outline: 2px solid var(--fx-accent);
   outline-offset: 2px;
 }
@@ -506,7 +509,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     '<p id="fx-summary" role="status">Loading…</p>' +
     '<h3 class="fx-h3">On your reader</h3>' +
     '<p class="fx-note">Switching here applies at once; if it could not, the row says that a restart is needed.</p>' +
-    '<div id="fx-reader">' + SKELETON_ROW.repeat(3) + '</div>' +
+    '<div id="fx-reader" tabindex="-1">' + SKELETON_ROW.repeat(3) + '</div>' +
     '<h3 class="fx-h3">Add a font</h3>' +
     '<div class="fx-search"><label for="fx-search">Search</label>' +
     '<input id="fx-search" type="search" placeholder="Name, purpose or licence" autocomplete="off">' +
@@ -868,9 +871,10 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   // --- on your reader ------------------------------------------------------
   // What a row offers: the words when it is the reading font, Use otherwise;
-  // Replace for a family the catalogue renamed; Remove for every family, never
-  // for the built-in font. While the family has a request in flight nothing
-  // here can be pressed. The buttons are bound by later steps.
+  // Replace for a family the catalogue renamed (`renamed`: the family it is
+  // called now); Remove for every family, never for the built-in font. While
+  // the family has a request in flight nothing here can be pressed. The
+  // buttons are bound by later steps.
   function readerActionsInner(name, renamed) {
     const id = escapeHtml(name);
     const lock = busy.has(name) ? ' disabled' : '';
@@ -878,7 +882,11 @@ CrossPoint.registerPlugin(async (container, api) => {
     let html = isReading
       ? '<span class="fx-reading">Reading font</span>'
       : '<button type="button" class="fx-btn" id="fx-r-use-' + id + '"' + lock + '>Use</button>';
-    if (renamed) html += '<button type="button" class="fx-btn" id="fx-r-replace-' + id + '"' + lock + '>Replace</button>';
+    // Replace brings the new family in: it waits with that family too.
+    if (renamed) {
+      html += '<button type="button" class="fx-btn" id="fx-r-replace-' + id + '"' +
+        (lock || busy.has(renamed.name) ? ' disabled' : '') + '>Replace</button>';
+    }
     if (name !== 'builtin') {
       html += '<button type="button" class="fx-btn fx-btn-danger" id="fx-r-remove-' + id + '"' + lock + '>Remove</button>';
     }
@@ -907,13 +915,13 @@ CrossPoint.registerPlugin(async (container, api) => {
         : '') +
       (shown ? '' : '<p class="fx-text fx-hint">Not in this catalogue.</p>') +
       '<p class="fx-text fx-hint" id="fx-r-sizes-' + id + '">' + sizesText(installed.get(name) || new Set()) + '</p>' +
-      '<div class="fx-actions" id="fx-r-actions-' + id + '">' + readerActionsInner(name, !!renamed) + '</div>' +
+      '<div class="fx-actions" id="fx-r-actions-' + id + '">' + readerActionsInner(name, renamed) + '</div>' +
       msgRowHtml('fx-r-', id) +
       '</div>';
   }
 
   // The buttons of a reader row are painted again with every change of state,
-  // and bound again with them. Replace is bound by a later step.
+  // and bound again with them.
   function bindReaderActions(name) {
     const id = escapeHtml(name);
     // The reading font has the words where its Use button would be.
@@ -924,6 +932,12 @@ CrossPoint.registerPlugin(async (container, api) => {
       };
     }
     if (name === 'builtin') return;
+    const renamed = byName(name) ? null : replacementFor(name);
+    if (renamed) {
+      el('fx-r-replace-' + id).onclick = function () {
+        return replaceFamily(name, renamed, focusFromKeyboard());
+      };
+    }
     el('fx-r-remove-' + id).onclick = function () {
       return removeInstalled(name, 'r:' + name, false, focusFromKeyboard());
     };
@@ -957,6 +971,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     readerSignature = shape.signature;
     readerPainted = [];
     linesPainted = new Set();
+    replaceAllButton = null;
     if (readerState === 'error') {
       box.innerHTML = '<div class="fx-msgrow"><p class="fx-text">Couldn\'t read the reader\'s fonts.</p>' +
         '<button type="button" class="fx-btn" id="fx-retry-reader">Retry</button></div>';
@@ -977,15 +992,20 @@ CrossPoint.registerPlugin(async (container, api) => {
       '" id="fx-r-row-' + id(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>';
     // A line where a row of its group was.
     const rows = shape.rows;
+    const many = shape.toReplace.length >= 2;
     box.innerHTML =
       (!names.length ? '<p class="fx-text">Nothing installed yet. Add a font below.</p>' : '') +
-      (shape.toReplace.length >= 2
-        ? '<p class="fx-msgrow"><button type="button" class="fx-btn" id="fx-replace-all">Replace all</button></p>'
+      (many
+        ? '<p class="fx-msgrow"><button type="button" class="fx-btn" id="fx-replace-all"' + (replacing ? ' disabled' : '') + '>Replace all</button></p>'
         : '') +
       (names.length ? '<div class="fx-row fx-row-plain" id="fx-r-row-builtin" tabindex="-1">' + readerRowInner('builtin') + '</div>' : '') +
       rows.map((name) => (gone.has(name) ? line(name) : row(name))).join('');
     readerPainted = (names.length ? ['builtin'] : []).concat(rows);
     linesPainted = new Set(rows.filter((name) => gone.has(name)));
+    if (many) {
+      replaceAllButton = el('fx-replace-all');
+      replaceAllButton.onclick = function () { return replaceAll(focusFromKeyboard()); };
+    }
     for (const name of readerPainted) {
       if (!linesPainted.has(name)) bindReaderActions(name);
     }
@@ -1000,7 +1020,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     // The line of a family taken off has its note only.
     if (!linesPainted.has(name)) {
       if (name !== 'builtin') el('fx-r-sizes-' + id).textContent = sizesText(installed.get(name) || new Set());
-      el('fx-r-actions-' + id).innerHTML = readerActionsInner(name, !byName(name) && !!replacementFor(name));
+      el('fx-r-actions-' + id).innerHTML = readerActionsInner(name, byName(name) ? null : replacementFor(name));
       bindReaderActions(name);
     }
     paintNote('r:' + name, id, 'fx-r-');
@@ -1296,11 +1316,56 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
-  // Both of a family's rows offer nothing while a request of its own is in flight.
+  // Both of a family's rows offer nothing while a request of its own is in
+  // flight; nor does the Replace of the families it stands in for.
   function setBusy(name, on) {
     if (on) busy.add(name); else busy.delete(name);
     refreshCatalogRow(name);
     refreshReaderRow(name);
+    for (const old of readerShape().toReplace) if (old !== name) refreshReaderRow(old);
+  }
+
+  // An install's files: the sizes chosen for the family and not on the reader.
+  function installList(fam) {
+    const had = installed.get(fam.name) || new Set();
+    const pts = Array.from(pickedFor(fam));
+    return { had, list: (fam.files || []).filter((f) => pts.includes(f.pt) && !had.has(f.pt)) };
+  }
+
+  // Brings the files over, and keeps the page's idea of the family up to date
+  // with what is on the card. Throws when a file did not come (`e.kept`: how
+  // many stayed). Whether the reader was told, for a family it lists at once.
+  async function bringIn(fam, list, had, onProgress) {
+    await installSizes(fam, list.map((f) => f.pt), onProgress);
+    const sizes = new Set(had);
+    for (const f of list) sizes.add(f.pt);
+    // On the card from here on, whatever the reader makes of them.
+    installed.set(fam.name, sizes);
+    gone.delete(fam.name);
+    if (order.indexOf(fam.name) < 0) order.push(fam.name);
+    return refreshRegistry(fam, list);
+  }
+
+  // After a failed install: the files that stayed on the card are installed,
+  // as far as this page knows.
+  function keepArrived(fam, list, had, kept) {
+    if (!kept) return;
+    const sizes = new Set(had);
+    for (let i = 0; i < kept; i++) sizes.add(list[i].pt);
+    installed.set(fam.name, sizes);
+  }
+
+  // Why an install did not finish.
+  function installReason(fam, e) {
+    return (e.file ? 'Couldn\'t download ' + e.file : 'Couldn\'t install ' + fam.name) + ' (' +
+      (e.status ? 'HTTP ' + e.status : (e.error || e.message)) + ').';
+  }
+
+  // ... and what the family has on the card.
+  function installFailure(fam, e) {
+    const now = installed.get(fam.name);
+    return installReason(fam, e) +
+      (now && now.size ? ' ' + now.size + (now.size === 1 ? ' size is' : ' sizes are') + ' in place.' : ' Nothing was installed.');
   }
 
   // Installs the sizes the row's choice has and the reader lacks, and says how
@@ -1308,9 +1373,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function installFamily(fam, key, keyboard) {
     const name = fam.name;
     const id = escapeHtml(name);
-    const had = installed.get(name) || new Set();
-    const pts = Array.from(pickedFor(fam));
-    const list = (fam.files || []).filter((f) => pts.includes(f.pt) && !had.has(f.pt));
+    const { had, list } = installList(fam);
     if (!list.length || busy.has(name)) return;
     const weight = (n) => list.slice(0, n).reduce((sum, f) => sum + (f.size || 0), 0);
     const started = Date.now();
@@ -1320,34 +1383,18 @@ CrossPoint.registerPlugin(async (container, api) => {
     let text = '';
     let ops = [];
     try {
-      await installSizes(fam, list.map((f) => f.pt), (done, files) => {
+      const refreshed = await bringIn(fam, list, had, (done, files) => {
         if (done < files.length) {
           setNoteText(key, 'Downloading ' + (done + 1) + ' of ' + files.length + ' · ' +
             sizeText(weight(done)) + ' of ' + sizeText(weight(files.length)));
         }
       });
-      const sizes = new Set(had);
-      for (const f of list) sizes.add(f.pt);
-      // On the card from here on, whatever the reader makes of them.
-      installed.set(name, sizes);
-      gone.delete(name);
-      if (order.indexOf(name) < 0) order.push(name);
-      const refreshed = await refreshRegistry(fam, list);
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       text = 'Installed in ' + seconds + ' s.' + (refreshed ? '' : ' Restart the reader to see it.');
       ops = ['use'];
     } catch (e) {
-      // The files that stayed on the card are installed, as far as this page knows.
-      const kept = e.kept || 0;
-      if (kept) {
-        const sizes = new Set(had);
-        for (let i = 0; i < kept; i++) sizes.add(list[i].pt);
-        installed.set(name, sizes);
-      }
-      const now = installed.get(name);
-      text = (e.file ? 'Couldn\'t download ' + e.file : 'Couldn\'t install ' + name) + ' (' +
-        (e.status ? 'HTTP ' + e.status : (e.error || e.message)) + ').' +
-        (now && now.size ? ' ' + now.size + (now.size === 1 ? ' size is' : ' sizes are') + ' in place.' : ' Nothing was installed.');
+      keepArrived(fam, list, had, e.kept || 0);
+      text = installFailure(fam, e);
       ops = ['retry'];
     }
     setNote(key, text, ops, ops.indexOf('retry') >= 0 ? () => installFamily(fam, key, focusFromKeyboard()) : null);
@@ -1508,6 +1555,125 @@ CrossPoint.registerPlugin(async (container, api) => {
     refreshCatalogRow(before);
     syncReader([name, before || 'builtin']);
     if (keyboard) focusAfterUse(key, name);
+  }
+
+  // --- replace -------------------------------------------------------------
+  // Takes a family off the reader for a replace, and off the page's state; a
+  // reason when it could not.
+  async function takeOff(name) {
+    try {
+      await removeFamily(name);
+    } catch (e) {
+      return 'Couldn\'t remove ' + name + ' (' + e.message + ').';
+    }
+    installed.delete(name);
+    gone.add(name);
+    if (readingFont === name) readingFont = '';
+    return '';
+  }
+
+  // The steps of a replace, each after the one before: what the old family's
+  // line says at the end, and what it offers. `reading`: the old family is
+  // the reading font, so the new one is switched to before it goes, and it
+  // goes only when that switch applied at once — unless it is gone already.
+  async function runReplace(old, fam, reading, key) {
+    const name = fam.name;
+    const retry = () => replaceFamily(old, fam, focusFromKeyboard(), reading);
+    // Gone already: the retry after the limit took it. At the limit a place
+    // has to open before a family that is new to the reader fits.
+    let taken = !installed.has(old);
+    if (!taken && !installed.has(name) && atLimit()) {
+      const failed = await takeOff(old);
+      if (failed) return { text: failed, ops: [] };
+      taken = true;
+    }
+    // The new family, with the sizes chosen for it; nothing to bring in when
+    // it is there already.
+    const { had, list } = installList(fam);
+    const weight = (n) => list.slice(0, n).reduce((sum, f) => sum + (f.size || 0), 0);
+    let refreshed = true;
+    if (list.length) {
+      try {
+        refreshed = await bringIn(fam, list, had, (done, files) => {
+          if (done < files.length) {
+            setNoteText(key, 'Downloading ' + (done + 1) + ' of ' + files.length + ' · ' +
+              sizeText(weight(done)) + ' of ' + sizeText(weight(files.length)));
+          }
+        });
+      } catch (e) {
+        keepArrived(fam, list, had, e.kept || 0);
+        // With the old family gone the new one is the way forward: its files are
+        // the catalogue's now.
+        return taken
+          ? { text: old + ' was removed, but ' + name + ' did not install: ' + installReason(fam, e), ops: ['retry'], redo: retry }
+          : { text: installFailure(fam, e) + ' ' + old + ' is still installed.', ops: ['retry'], redo: retry };
+      }
+    }
+    let live = false;
+    if (reading) {
+      setNoteText(key, 'Switching…');
+      live = await applyLive(name);
+      if (!live) {
+        try {
+          await writeReadingFont(name);
+        } catch (e) {
+          return taken
+            ? { text: 'Replaced ' + old + ' with ' + name + '. Couldn\'t set the reading font (' + e.message + ').', ops: ['retry'], redo: retry }
+            : { text: 'Couldn\'t set the reading font (' + e.message + '). ' + old + ' is still installed.', ops: ['retry'], redo: retry };
+        }
+      }
+      readingFont = name;
+      retireNotes(old, name, key);
+      // The reader did not take the switch: the old family stays, to read
+      // until the restart.
+      if (!live && !taken) {
+        return { text: name + ' will be the reading font after a restart. ' + old + ' is still installed.', ops: [] };
+      }
+    }
+    if (!taken) {
+      const failed = await takeOff(old);
+      // The new family is in; the row's Replace is the way to finish.
+      if (failed) return { text: failed, ops: [] };
+    }
+    let text = 'Replaced ' + old + ' with ' + name + '.';
+    if (reading) text += live ? ' It is now your reading font.' : ' It will be your reading font after a restart.';
+    else if (!refreshed) text += ' Restart the reader to see it.';
+    return { text, ops: [] };
+  }
+
+  // Puts the family the catalogue renamed to in the old one's place, and says
+  // how it goes in the old family's line, which stays where its row was.
+  async function replaceFamily(old, fam, keyboard, reading) {
+    if (busy.has(old) || busy.has(fam.name)) return;
+    const key = 'r:' + old;
+    const id = escapeHtml(old);
+    setNote(key, '', []);
+    setBusy(old, true);
+    setBusy(fam.name, true);
+    if (keyboard) focusRow(key, id);
+    const result = await runReplace(old, fam, reading === undefined ? readingFont === old : reading, key);
+    setNote(key, result.text, result.ops, result.redo || null);
+    setBusy(old, false);
+    setBusy(fam.name, false);
+    renderSummary();
+    if (chipKeys().join() !== chips.join()) renderChips();
+    syncReader([old, fam.name]);
+    if (keyboard) focusNote(key, id);
+  }
+
+  // Every family the catalogue renamed, one after another, each with its own
+  // line. The button that asked goes with the last, so from the keyboard the
+  // focus waits on the section.
+  async function replaceAll(keyboard) {
+    if (replacing) return;
+    const list = readerShape().toReplace;
+    if (!list.length) return;
+    replacing = true;
+    if (keyboard) el('fx-reader').focus();
+    for (const old of list) await replaceFamily(old, replacementFor(old), false);
+    replacing = false;
+    // Some are left to replace (a line of theirs says why): the button works again.
+    if (replaceAllButton) replaceAllButton.disabled = false;
   }
 
   function bindCatalogRow(fam) {
