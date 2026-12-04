@@ -1118,6 +1118,142 @@ test('a specimen painted again keeps the crop read the first time', async () => 
 const saidIn = (page, name) => page.getElementById('fx-r-msg-' + name).textContent;
 const buttonsIn = (page, prefix, name) => [...page.elements.keys()].filter((id) => id.startsWith(prefix + 'do-' + name + '-'));
 
+test('removes at once and leaves a way back', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-remove-WPCharter').onclick();
+  assert.deepEqual(h.state.deletes, ['WPCharter']);
+  // Its row is now a line with what happened and the way back, where the row was.
+  assert.match(page.getElementById('fx-r-row-WPCharter').className, /fx-gone/);
+  assert.equal(saidIn(page, 'WPCharter'), 'Removed WPCharter.');
+  assert.equal(page.getElementById('fx-r-do-WPCharter-reinstall').textContent, 'Reinstall');
+  assert.equal(page.elements.has('fx-r-actions-WPCharter'), false);
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  // The catalogue row knows.
+  assert.deepEqual(primaryOf(page, 'WPCharter'), ['Install', false]);
+  assert.equal(page.elements.has('fx-c-remove-WPCharter'), false);
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, '');
+  assert.equal(page.getElementById('fx-summary').textContent, '3 of 128 families in use');
+  // The way back: the Reader set, and the row is a row again.
+  await page.getElementById('fx-r-do-WPCharter-reinstall').onclick();
+  assert.deepEqual(h.state.downloads.map((d) => d.dest.split('/').pop()).filter((f, i, all) => all.indexOf(f) === i),
+    ['WPCharter_12.cpfont', 'WPCharter_14.cpfont', 'WPCharter_16.cpfont', 'WPCharter_18.cpfont']);
+  assert.equal(page.getElementById('fx-r-sizes-WPCharter').textContent, '12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-r-remove-WPCharter').tag, 'button');
+  assert.doesNotMatch(page.getElementById('fx-r-row-WPCharter').className, /fx-gone/);
+  assert.match(saidIn(page, 'WPCharter'), /^Installed in \d+ s\.$/);
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, 'Installed: 12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  assert.deepEqual(primaryOf(page, 'WPCharter'), ['Installed', true]);
+
+  // A family the catalogue does not list: nothing fails silently, and there is
+  // no way back to offer.
+  h.fail.delete = true;
+  await page.getElementById('fx-r-remove-MyFont').onclick();
+  assert.equal(saidIn(page, 'MyFont'), "Couldn't remove MyFont (delete failed (500)).");
+  assert.equal(page.getElementById('fx-r-remove-MyFont').tag, 'button', 'the row stays');
+  assert.equal(page.getElementById('fx-r-sizes-MyFont').textContent, '14 pt');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  h.fail.delete = false;
+  await page.getElementById('fx-r-remove-MyFont').onclick();
+  assert.equal(saidIn(page, 'MyFont'), 'Removed MyFont.');
+  assert.match(page.getElementById('fx-r-row-MyFont').className, /fx-gone/);
+  assert.deepEqual(buttonsIn(page, 'fx-r-', 'MyFont'), []);
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  assert.equal(page.getElementById('fx-summary').textContent, '3 of 128 families in use');
+
+  // Under the Installed chip the row leaves the list with the family.
+  await pickChip(page, 'installed');
+  assertRow(page, 'fx-c-', 'WPCharter');
+  await page.getElementById('fx-r-remove-WPCharter').onclick();
+  assert.equal(page.elements.has('fx-c-row-WPCharter'), false);
+  assertRow(page, 'fx-c-', 'Lexend');
+});
+
+test('asks before removing the reading font', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-remove-Lexend').onclick();
+  assert.deepEqual(h.state.deletes, [], 'nothing deleted yet');
+  assert.equal(saidIn(page, 'Lexend'), 'Lexend is your reading font. Remove it anyway?');
+  assert.equal(page.getElementById('fx-r-do-Lexend-confirm').textContent, 'Remove anyway');
+  assert.equal(page.getElementById('fx-r-do-Lexend-keep').textContent, 'Keep');
+  // Keep clears the line.
+  await page.getElementById('fx-r-do-Lexend-keep').onclick();
+  assert.equal(saidIn(page, 'Lexend'), '');
+  assert.deepEqual(buttonsIn(page, 'fx-r-', 'Lexend'), []);
+  assert.equal(page.getElementById('fx-c-state-Lexend').textContent, 'Reading font');
+  // Asked again: confirmed.
+  await page.getElementById('fx-r-remove-Lexend').onclick();
+  await page.getElementById('fx-r-do-Lexend-confirm').onclick();
+  assert.deepEqual(h.state.deletes, ['Lexend']);
+  assert.equal(saidIn(page, 'Lexend'), 'Removed Lexend.');
+  assert.equal(page.getElementById('fx-r-do-Lexend-reinstall').textContent, 'Reinstall');
+  // The built-in font reads now.
+  assert.match(page.getElementById('fx-r-actions-builtin').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.elements.has('fx-r-use-builtin'), false);
+  assert.equal(page.getElementById('fx-c-state-Lexend').textContent, '');
+  assert.deepEqual(primaryOf(page, 'Lexend'), ['Install', false]);
+  assert.equal(page.getElementById('fx-summary').textContent, '3 of 128 families in use');
+
+  // From the catalogue's row: asked there, answered there.
+  const g = makeHarness();
+  g.state.settings = { fontPointSize: 12, sdFontFamilyName: 'WPCharter' };
+  await open(g);
+  const p2 = g.page;
+  await p2.getElementById('fx-c-remove-WPCharter').onclick();
+  assert.deepEqual(g.state.deletes, []);
+  assert.equal(msgOf(p2, 'WPCharter'), 'WPCharter is your reading font. Remove it anyway?');
+  assert.equal(p2.getElementById('fx-c-do-WPCharter-confirm').textContent, 'Remove anyway');
+  await p2.getElementById('fx-c-do-WPCharter-confirm').onclick();
+  assert.deepEqual(g.state.deletes, ['WPCharter']);
+  assert.equal(msgOf(p2, 'WPCharter'), 'Removed WPCharter.');
+  assert.equal(p2.getElementById('fx-c-do-WPCharter-reinstall').textContent, 'Reinstall');
+  assert.equal(p2.elements.has('fx-r-row-WPCharter'), false, 'no row left above to carry it');
+  assert.match(p2.getElementById('fx-r-actions-builtin').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+});
+
+test('keeps the keyboard safe around Remove', async () => {
+  // The question: the safe answer has the focus, and Keep hands it back.
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const remove = page.getElementById('fx-r-remove-Lexend');
+  page.activeElement = remove;
+  remove.matches = () => true;
+  await remove.onclick();
+  assert.equal(page.focused[page.focused.length - 1], 'fx-r-do-Lexend-keep');
+  await page.getElementById('fx-r-do-Lexend-keep').onclick();
+  assert.equal(page.focused[page.focused.length - 1], 'fx-r-remove-Lexend');
+  // A removal: the row while it runs, the way back at the end.
+  const g = makeHarness();
+  await open(g);
+  const button = g.page.getElementById('fx-r-remove-WPCharter');
+  g.page.activeElement = button;
+  button.matches = () => true;
+  g.block = true;
+  const removing = button.onclick();
+  await sleep(30);
+  assert.equal(g.page.focused[g.page.focused.length - 1], 'fx-r-row-WPCharter');
+  assert.equal(g.page.getElementById('fx-c-remove-WPCharter').disabled, true);
+  g.release();
+  await removing;
+  assert.equal(g.page.focused[g.page.focused.length - 1], 'fx-r-do-WPCharter-reinstall');
+});
+
+test('lets the other families in once one leaves the limit', async () => {
+  const h = makeHarness();
+  h.state.installedFamilies = h.state.installedFamilies.concat(
+    Array.from({ length: 124 }, (_, i) => ({ name: 'Family' + String(i + 1).padStart(3, '0'), sizes: [12], files: [] })));
+  await open(h);
+  assert.deepEqual(primaryOf(h.page, 'WPMono'), ['Family limit reached', true]);
+  await h.page.getElementById('fx-r-remove-WPCharter').onclick();
+  assert.deepEqual(primaryOf(h.page, 'WPMono'), ['Install', false]);
+  assert.equal(h.page.getElementById('fx-summary').textContent, '127 of 128 families in use. 1 family left.');
+});
+
 // The slot a family's name sits at in the font menu: the built-in font's, then
 // the reader's families in its order.
 const slotOf = (h, name) => 1 + h.state.installedFamilies.findIndex((f) => f.name === name);
