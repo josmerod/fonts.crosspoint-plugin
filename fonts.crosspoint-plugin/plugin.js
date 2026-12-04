@@ -21,6 +21,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   const PAGE_SIZE = 40;
   // From this many families left, the summary line counts them.
   const NEAR_LIMIT = 8;
+  // The sizes CrossNext can offer from a bitmap family: a row's default choice.
+  const READER_SIZES = [12, 14, 16, 18];
   // The chips, in the order they are painted: the key, its label, and whether
   // it is always painted.
   const CHIPS = [
@@ -41,6 +43,9 @@ CrossPoint.registerPlugin(async (container, api) => {
   let chip = 'all';
   let chips = ['all'];
   let shown = PAGE_SIZE;
+  let picked = new Map();     // catalogue name -> Set of points chosen in its box
+  const openSizes = new Set(); // catalogue names whose Sizes box is open
+  const openMore = new Set();  // catalogue names whose More box is open
 
   const CSS = `
 #plugin-fonts {
@@ -377,6 +382,12 @@ CrossPoint.registerPlugin(async (container, api) => {
   gap: var(--fx-s2);
   margin: var(--fx-s2) 0;
 }
+/* The sizes side by side as the width allows; reading order is their order. */
+#plugin-fonts .fx-size-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  column-gap: var(--fx-s4);
+}
 #plugin-fonts .fx-size {
   display: flex;
   align-items: center;
@@ -532,7 +543,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   // A file's weight: bytes, then kilobytes, then megabytes to one decimal.
   function sizeText(bytes) {
     if (bytes < 1024) return bytes + ' B';
-    if (bytes < 102400) return Math.round(bytes / 1024) + ' KB';
+    if (bytes < 1048576) return Math.round(bytes / 1024) + ' KB';
     return (bytes / 1048576).toFixed(1) + ' MB';
   }
 
@@ -940,8 +951,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     };
   }
 
-  // One catalogue family: the specimen, what it is, and its controls. The
-  // actions, the sizes and the message line are bound by later steps.
+  // One catalogue family: the specimen, what it is, and the boxes that hold
+  // its controls. What depends on the state — the actions, the boxes, the
+  // state line — is filled in by syncCatalogRow.
   function catalogRowInner(fam) {
     const name = escapeHtml(fam.name);
     const id = (part) => 'fx-c-' + part + '-' + name;
@@ -957,22 +969,18 @@ CrossPoint.registerPlugin(async (container, api) => {
       '<p class="fx-text fx-desc">' + escapeHtml(fam.description || '') + '</p>' +
       '<p class="fx-text fx-facts">' + facts.filter(Boolean).join(' · ') + '</p>' +
       '<p class="fx-state" id="' + id('state') + '"></p>' +
-      '<div class="fx-actions" id="' + id('actions') + '">' +
-        '<button type="button" class="fx-btn fx-btn-primary" id="' + id('install') + '">Install</button>' +
-        '<button type="button" class="fx-btn fx-btn-danger" id="' + id('remove') + '">Remove</button>' +
-      '</div>' +
+      '<div class="fx-actions" id="' + id('actions') + '"></div>' +
       msgRowHtml('fx-c-', name) +
-      '<details class="fx-sizes"><summary>Sizes · <span id="' + id('sizesum') + '">' +
-        sizesText(new Set(sizes)) + ' · ' + sizeText(sizes.reduce((n, pt) => n + fileSize(fam, pt), 0)) +
-      '</span></summary>' +
+      '<details class="fx-sizes" id="' + id('sizes') + '"><summary>Sizes · <span id="' + id('sizesum') + '"></span></summary>' +
         '<div class="fx-presets">' +
           '<button type="button" class="fx-btn" id="' + id('preset-reader') + '">Reader</button>' +
           '<button type="button" class="fx-btn" id="' + id('preset-all') + '">All</button>' +
         '</div>' +
+        '<div class="fx-size-list">' +
         sizes.map((pt) => '<label class="fx-size"><input type="checkbox" id="' + id('size') + '-' + pt + '">' +
-          pt + ' pt · ' + sizeText(fileSize(fam, pt)) + '</label>').join('') +
+          pt + ' pt · ' + sizeText(fileSize(fam, pt)) + '</label>').join('') + '</div>' +
       '</details>' +
-      '<details class="fx-more"><summary>More</summary>' +
+      '<details class="fx-more" id="' + id('more') + '"><summary>More</summary>' +
         '<p class="fx-text">' + escapeHtml(fam.description || '') + '</p>' +
         previews.map((p) => '<img alt="' + escapeHtml((fam.title || fam.name) + ' at ' + p.pt + ' pt') +
           '" width="480" height="800" loading="lazy" decoding="async" src="' + escapeHtml(rawBase + p.path) + '">').join('') +
@@ -980,6 +988,94 @@ CrossPoint.registerPlugin(async (container, api) => {
           (fam.source ? ' · Source: ' + escapeHtml(fam.source) : '') + '</p>' +
       '</details>' +
       '</div>';
+  }
+
+  // --- the choice of sizes -------------------------------------------------
+  function atLimit() {
+    return maxFamilies > 0 && installed.size >= maxFamilies;
+  }
+
+  function isInstalled(name) {
+    const have = installed.get(name);
+    return !!(have && have.size);
+  }
+
+  // The family's sizes among 12, 14, 16 and 18 pt; all of them when it has none.
+  function readerSet(fam) {
+    const all = fam.sizes || [];
+    const reader = all.filter((pt) => READER_SIZES.indexOf(pt) >= 0);
+    return new Set(reader.length ? reader : all);
+  }
+
+  // What a row would install: the choice made in its box, else its Reader set.
+  function pickedFor(fam) {
+    return picked.has(fam.name) ? picked.get(fam.name) : readerSet(fam);
+  }
+
+  // "12 14 16 18 pt · 0.5 MB": the choice and its weight.
+  function sizesSummary(fam) {
+    const pts = Array.from(pickedFor(fam)).sort((a, b) => a - b);
+    if (!pts.length) return 'No size';
+    const weight = pts.reduce((n, pt) => n + fileSize(fam, pt), 0);
+    return pts.join(' ') + ' pt · ' + sizeText(weight);
+  }
+
+  // What a row's primary button says, and whether it can be pressed.
+  function primaryLabel(fam) {
+    if (!pickedFor(fam).size) return { text: 'Choose a size', disabled: true };
+    if (!isInstalled(fam.name)) {
+      return atLimit() ? { text: 'Family limit reached', disabled: true } : { text: 'Install', disabled: false };
+    }
+    const have = installed.get(fam.name);
+    const adding = Array.from(pickedFor(fam)).filter((pt) => !have.has(pt)).length;
+    if (!adding) return { text: 'Installed', disabled: true };
+    return { text: 'Add ' + adding + (adding === 1 ? ' size' : ' sizes'), disabled: false };
+  }
+
+  // One primary button, and Remove once anything of the family is there. The
+  // buttons are bound by later steps.
+  function catalogActionsInner(fam) {
+    const name = escapeHtml(fam.name);
+    const label = primaryLabel(fam);
+    return '<button type="button" class="fx-btn fx-btn-primary" id="fx-c-install-' + name + '"' +
+      (label.disabled ? ' disabled' : '') + '>' + label.text + '</button>' +
+      (isInstalled(fam.name)
+        ? '<button type="button" class="fx-btn fx-btn-danger" id="fx-c-remove-' + name + '">Remove</button>'
+        : '');
+  }
+
+  // What depends on the state in a row that is on the page.
+  function syncCatalogRow(fam) {
+    const name = fam.name;
+    const choice = pickedFor(fam);
+    for (const pt of fam.sizes || []) el('fx-c-size-' + name + '-' + pt).checked = choice.has(pt);
+    el('fx-c-sizesum-' + name).textContent = sizesSummary(fam);
+    const have = installed.get(name);
+    el('fx-c-state-' + name).textContent = !isInstalled(name) ? ''
+      : readingFont === name ? 'Reading font' : 'Installed: ' + sizesText(have);
+    el('fx-c-actions-' + name).innerHTML = catalogActionsInner(fam);
+  }
+
+  function bindCatalogRow(fam) {
+    const name = fam.name;
+    // A box left open stays open when the list is painted again.
+    const sizes = el('fx-c-sizes-' + name);
+    const more = el('fx-c-more-' + name);
+    sizes.open = openSizes.has(name);
+    sizes.ontoggle = function () { if (this.open) openSizes.add(name); else openSizes.delete(name); };
+    more.open = openMore.has(name);
+    more.ontoggle = function () { if (this.open) openMore.add(name); else openMore.delete(name); };
+    el('fx-c-preset-reader-' + name).onclick = () => { picked.set(name, readerSet(fam)); syncCatalogRow(fam); };
+    el('fx-c-preset-all-' + name).onclick = () => { picked.set(name, new Set(fam.sizes || [])); syncCatalogRow(fam); };
+    for (const pt of fam.sizes || []) {
+      el('fx-c-size-' + name + '-' + pt).onchange = function () {
+        const choice = new Set(pickedFor(fam));
+        if (this.checked) choice.add(pt);
+        else choice.delete(pt);
+        picked.set(name, choice);
+        syncCatalogRow(fam);
+      };
+    }
   }
 
   function renderList() {
@@ -1015,7 +1111,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     listEl.innerHTML = rows.map((fam) =>
       '<div class="fx-row" id="fx-c-row-' + escapeHtml(fam.name) + '" tabindex="-1">' + catalogRowInner(fam) + '</div>').join('');
     for (const fam of rows) {
-      for (const pt of fam.sizes || []) el('fx-c-size-' + fam.name + '-' + pt).checked = true;
+      bindCatalogRow(fam);
+      syncCatalogRow(fam);
       if (specimenOf(fam)) loadSpecimen(el('fx-c-img-' + fam.name));
     }
     // The button outside the list stays as it is while there is more to show,

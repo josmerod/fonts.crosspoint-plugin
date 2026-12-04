@@ -796,6 +796,99 @@ async function tick(page, name, pt, on) {
 }
 const pickChip = (page, key) => page.getElementById('fx-chip-' + key).onchange.call(page.getElementById('fx-chip-' + key));
 
+test('selects the reader sizes by default and keeps the choice across filtering', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // 12, 14, 16 and 18 pt: the sizes the reader can offer from a family.
+  assert.deepEqual(ticked(page, 'Lexend', PTS), [12, 14, 16, 18]);
+  assert.equal(summaryOf(page, 'Lexend'), '12 14 16 18 pt · 560 KB');
+  // All: every size the family has.
+  await page.getElementById('fx-c-preset-all-Lexend').onclick();
+  assert.deepEqual(ticked(page, 'Lexend', PTS), PTS);
+  assert.equal(summaryOf(page, 'Lexend'), '6 12 14 16 18 pt · 600 KB');
+  // A box unticked drops its size.
+  await tick(page, 'Lexend', 6, false);
+  assert.equal(summaryOf(page, 'Lexend'), '12 14 16 18 pt · 560 KB');
+  // The choice outlives a repaint.
+  await page.getElementById('fx-c-preset-all-Lexend').onclick();
+  await pickChip(page, 'mono');
+  assert.equal(page.elements.has('fx-c-row-Lexend'), false);
+  await pickChip(page, 'all');
+  assert.deepEqual(ticked(page, 'Lexend', PTS), PTS, 'the choice survives filtering');
+  assert.equal(summaryOf(page, 'Lexend'), '6 12 14 16 18 pt · 600 KB');
+  // Reader is the way back to the default.
+  await page.getElementById('fx-c-preset-reader-Lexend').onclick();
+  assert.deepEqual(ticked(page, 'Lexend', PTS), [12, 14, 16, 18]);
+  // A box left open does not close on a repaint.
+  const sizes = page.getElementById('fx-c-sizes-Lexend');
+  sizes.open = true;
+  sizes.ontoggle.call(sizes);
+  await pickChip(page, 'reading');
+  assert.equal(page.getElementById('fx-c-sizes-Lexend').open, true, 'still open after filtering');
+  await page.getElementById('fx-more').onclick();
+  assert.equal(page.getElementById('fx-c-sizes-Lexend').open, true, 'still open after Show 40 more');
+  const again = page.getElementById('fx-c-sizes-Lexend');
+  again.open = false;
+  again.ontoggle.call(again);
+  await pickChip(page, 'all');
+  assert.equal(page.getElementById('fx-c-sizes-Lexend').open, false, 'and it stays closed once closed');
+});
+
+test('labels the primary button install, add sizes or installed', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // Nothing of it on the reader.
+  assert.deepEqual(primaryOf(page, 'WPMono'), ['Install', false]);
+  assert.equal(page.elements.has('fx-c-remove-WPMono'), false, 'Remove only once something is there');
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, '');
+  // 12 and 14 pt are on the reader; the Reader set adds 16 and 18.
+  assert.deepEqual(primaryOf(page, 'Lexend'), ['Add 2 sizes', false]);
+  assert.equal(page.getElementById('fx-c-remove-Lexend').tag, 'button');
+  assert.equal(page.getElementById('fx-c-state-Lexend').textContent, 'Reading font');
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, 'Installed: 12 · 14 pt');
+  await tick(page, 'Lexend', 16, false);
+  await tick(page, 'Lexend', 18, false);
+  assert.deepEqual(primaryOf(page, 'Lexend'), ['Installed', true]);
+  assert.equal(summaryOf(page, 'Lexend'), '12 14 pt · 200 KB');
+  await tick(page, 'Lexend', 6, true);
+  assert.deepEqual(primaryOf(page, 'Lexend'), ['Add 1 size', false]);
+  // Nothing chosen: said so, and nothing to press.
+  await tick(page, 'Lexend', 6, false);
+  await tick(page, 'Lexend', 12, false);
+  await tick(page, 'Lexend', 14, false);
+  assert.deepEqual(primaryOf(page, 'Lexend'), ['Choose a size', true]);
+  assert.equal(summaryOf(page, 'Lexend'), 'No size');
+});
+
+test('disables install at the family limit and says why', async () => {
+  const h = makeHarness();
+  h.state.installedFamilies = h.state.installedFamilies.concat(
+    Array.from({ length: 124 }, (_, i) => ({ name: 'Family' + String(i + 1).padStart(3, '0'), sizes: [12], files: [] })));
+  await open(h);
+  assert.deepEqual(primaryOf(h.page, 'WPMono'), ['Family limit reached', true]);
+  // A top-up is not a new family.
+  assert.deepEqual(primaryOf(h.page, 'Lexend'), ['Add 2 sizes', false]);
+});
+
+test('offers every size of a family that has none of the reader set', async () => {
+  const odd = {
+    name: 'Odd', title: 'Odd', description: 'Odd, rasterized.', license: 'OFL', group: 'Reading',
+    licenseUrl: RAW + 'licenses/Odd-OFL.txt', styles: ['regular'], sizes: [6, 8],
+    files: [{ name: 'Odd_6.cpfont', pt: 6, size: 40960, crc32: 1 }, { name: 'Odd_8.cpfont', pt: 8, size: 81920, crc32: 2 }],
+    previews: [], source: 'Unmodified Fonts/Odd',
+  };
+  const h = makeHarness({ catalog: { ...CATALOG, families: [odd].concat(CATALOG.families) } });
+  await open(h);
+  const page = h.page;
+  assert.deepEqual(ticked(page, 'Odd', [6, 8]), [6, 8]);
+  assert.equal(summaryOf(page, 'Odd'), '6 8 pt · 120 KB');
+  assert.deepEqual(primaryOf(page, 'Odd'), ['Install', false]);
+  await page.getElementById('fx-c-preset-reader-Odd').onclick();
+  assert.deepEqual(ticked(page, 'Odd', [6, 8]), [6, 8], 'Reader has nothing of this family: all of it');
+});
+
 // What a catalogue row says in its message line.
 const msgOf = (page, name) => page.getElementById('fx-c-msg-' + name).textContent;
 // Lets one blocked download through, then waits for the next to be waiting.
