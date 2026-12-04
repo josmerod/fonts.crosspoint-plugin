@@ -1140,6 +1140,61 @@ test('says what failed and offers Retry', async () => {
   assert.deepEqual(primaryOf(p3, 'Lexend'), ['Add 1 size', false]);
 });
 
+// The catalogue's list does not wait for the reader's: its Install buttons
+// are there while /api/fonts is still on its way, and there all the same when
+// it failed. Without that list the panel cannot tell a family that was on the
+// card all along from one it has just begun, so a failed install takes
+// nothing off: what it does not know, it does not undo.
+test('takes nothing off over a failed install while the reader was not read', async () => {
+  const failing = { downloadFile: /WPCharter_16\.cpfont$/ };
+  // The reader has WPCharter (12 and 14 pt), and its list could not be read.
+  const h = makeHarness({ fail: { fonts: true, ...failing } });
+  await open(h);
+  const page = h.page;
+  assert.match(page.getElementById('fx-reader').innerHTML, /Couldn't read the reader's fonts\./);
+  assert.deepEqual(primaryOf(page, 'WPCharter'), ['Install', false], 'the row knows nothing of it, and offers the install');
+  await page.getElementById('fx-c-install-WPCharter').onclick();
+  assert.deepEqual(h.state.deletes, [], 'the family stays on the card');
+  assert.deepEqual(h.state.installedFamilies.find((f) => f.name === 'WPCharter').sizes, [12, 14], 'as it was');
+  assert.equal(msgOf(page, 'WPCharter'),
+    "Couldn't download WPCharter_16.cpfont (HTTP 502). Nothing was taken off the card (the reader's fonts were not read). 2 sizes arrived.");
+  assert.equal(page.getElementById('fx-c-do-WPCharter-retry').textContent, 'Retry');
+
+  // The list still on its way: the section is a skeleton, the list is painted.
+  const k = makeHarness({ fail: failing });
+  k.hold = (url) => url.startsWith('/api/fonts');
+  const { render } = await loadPlugin({ document: k.page, fetch: k.fetch, FormData: k.FormData, Blob: k.Blob });
+  render(k.page.container, k.api);
+  for (let i = 0; !k.page.elements.has('fx-c-install-WPCharter'); i++) {
+    assert.ok(i < 400, 'the list never painted');
+    await sleep(5);
+  }
+  assert.match(k.page.getElementById('fx-reader').innerHTML, /fx-skeleton/);
+  const installing = k.page.getElementById('fx-c-install-WPCharter').onclick();
+  for (let i = 0; !k.state.deletes.length && !msgOf(k.page, 'WPCharter'); i++) {
+    assert.ok(i < 400, 'the install neither took off nor ended');
+    await sleep(5);
+  }
+  try {
+    assert.deepEqual(k.state.deletes, [], 'the family stays on the card');
+    assert.equal(msgOf(k.page, 'WPCharter'),
+      "Couldn't download WPCharter_16.cpfont (HTTP 502). Nothing was taken off the card (the reader's fonts were not read). 2 sizes arrived.");
+  } finally {
+    k.release();
+  }
+  await installing;
+  assert.deepEqual(k.state.installedFamilies.find((f) => f.name === 'WPCharter').sizes, [12, 14], 'as it was');
+
+  // With the list read, a family the reader did not have is taken off whole
+  // when its install fails, as before.
+  const g = makeHarness({ fail: { downloadFile: /WPMono_16\.cpfont$/ } });
+  await open(g);
+  await g.page.getElementById('fx-c-install-WPMono').onclick();
+  assert.equal(msgOf(g.page, 'WPMono'), "Couldn't download WPMono_16.cpfont (HTTP 502). Nothing was installed.");
+  assert.deepEqual(g.state.deletes, ['WPMono']);
+  assert.equal(g.page.elements.has('fx-r-row-WPMono'), false);
+});
+
 test('keeps the keyboard where it was working', async () => {
   const h = makeHarness();
   await open(h);
@@ -1312,6 +1367,72 @@ test('keeps the keyboard safe around Remove', async () => {
   assert.equal(g.page.focused[g.page.focused.length - 1], 'fx-r-do-WPCharter-reinstall');
 });
 
+// A family has two rows, one in each section, and what is done in one the
+// other says: a note that told of the family as it was is taken off the other
+// row, and nothing is offered from it.
+test('keeps what a family\'s two rows say of it true', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // Put in from the list, taken off from above: the row in the list no longer
+  // says it is installed, nor offers it as the reading font.
+  await page.getElementById('fx-c-install-WPMono').onclick();
+  assert.equal(page.getElementById('fx-c-do-WPMono-use').textContent, 'Use this font');
+  const kept = page.getElementById('fx-c-do-WPMono-use').onclick;
+  await page.getElementById('fx-r-remove-WPMono').onclick();
+  assert.equal(msgOf(page, 'WPMono'), '');
+  assert.deepEqual(buttonsIn(page, 'fx-c-', 'WPMono'), []);
+  // A press kept from before does nothing: no setting is written for a family
+  // the reader does not have.
+  await kept();
+  assert.deepEqual(h.state.writes, []);
+  assert.deepEqual(h.state.settingsCalls, []);
+  assert.equal(h.state.settings.sdFontFamilyName, 'Lexend');
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, '');
+
+  // Taken off from above, put back from the list: the row above no longer says
+  // it was removed, nor offers to put it back.
+  await page.getElementById('fx-r-remove-WPCharter').onclick();
+  assert.equal(page.getElementById('fx-r-do-WPCharter-reinstall').textContent, 'Reinstall');
+  await page.getElementById('fx-c-install-WPCharter').onclick();
+  assert.equal(saidIn(page, 'WPCharter'), '');
+  assert.deepEqual(buttonsIn(page, 'fx-r-', 'WPCharter'), []);
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, 'Installed: 12 · 14 · 16 · 18 pt');
+
+  // A failed install, told in its row, is unsaid by a replace that brings the
+  // family in.
+  h.fail.downloadFile = /Cartilla_12\.cpfont$/;
+  await page.getElementById('fx-c-install-Cartilla').onclick();
+  assert.match(msgOf(page, 'Cartilla'), /^Couldn't download Cartilla_12\.cpfont/);
+  assert.equal(page.getElementById('fx-c-do-Cartilla-retry').textContent, 'Retry');
+  h.fail.downloadFile = null;
+  await page.getElementById('fx-r-replace-Andika').onclick();
+  assert.match(saidIn(page, 'Andika'), /^Replaced Andika with Cartilla\./);
+  assert.equal(msgOf(page, 'Cartilla'), '');
+  assert.deepEqual(buttonsIn(page, 'fx-c-', 'Cartilla'), []);
+
+  // The built-in row's note goes when another family is chosen, as any row's
+  // does; and a question left unanswered goes when the family it asks about
+  // stops being the reading font.
+  const g = makeHarness();
+  await open(g);
+  const p = g.page;
+  await p.getElementById('fx-r-use-builtin').onclick();
+  assert.equal(saidIn(p, 'builtin'), 'Built-in font. Restart the reader to apply.');
+  await p.getElementById('fx-r-use-WPCharter').onclick();
+  assert.equal(saidIn(p, 'builtin'), '');
+  await p.getElementById('fx-c-remove-WPCharter').onclick();
+  assert.equal(msgOf(p, 'WPCharter'), 'WPCharter is your reading font. Remove it anyway?');
+  assert.equal(p.getElementById('fx-c-do-WPCharter-confirm').textContent, 'Remove anyway');
+  await p.getElementById('fx-r-use-builtin').onclick();
+  assert.equal(msgOf(p, 'WPCharter'), '');
+  assert.equal(saidIn(p, 'WPCharter'), '');
+  assert.deepEqual(buttonsIn(p, 'fx-c-', 'WPCharter'), []);
+  assert.deepEqual(buttonsIn(p, 'fx-r-', 'WPCharter'), []);
+  assert.deepEqual(g.state.deletes, []);
+  assert.equal(p.getElementById('fx-c-state-WPCharter').textContent, 'Installed: 12 · 14 pt');
+});
+
 test('lets the other families in once one leaves the limit', async () => {
   const h = makeHarness();
   h.state.installedFamilies = h.state.installedFamilies.concat(
@@ -1393,6 +1514,100 @@ test('switches the reading font live through /api/settings', async () => {
   assert.match(msgOf(page, 'WPSuperlegible'), /^Installed in \d+ s\.$/);
   assert.equal(page.elements.has('fx-c-do-WPSuperlegible-use'), false);
   assert.equal(msgOf(page, 'WPMono'), '');
+});
+
+test('never posts the built-in slot or a guessed index', async () => {
+  // Each case: the setting goes into the file instead, and the row says a
+  // restart is needed.
+  const throughTheFile = async (arrange, methods, after) => {
+    const h = makeHarness();
+    arrange(h);
+    await open(h);
+    if (after) after(h);
+    await h.page.getElementById('fx-r-use-WPCharter').onclick();
+    assert.deepEqual(h.state.settingsCalls.map((c) => c.method), methods, 'which requests were made');
+    assert.equal(h.state.writes.length, 1, 'the file is written once');
+    assert.equal(h.state.writes[0].path, '/.crosspoint/settings.json');
+    assert.deepEqual(JSON.parse(h.state.writes[0].data), { fontPointSize: 12, sdFontFamilyName: 'WPCharter' });
+    assert.equal(saidIn(h.page, 'WPCharter'), 'Reading font: WPCharter. Restart the reader to apply.');
+    assert.match(h.page.getElementById('fx-r-actions-WPCharter').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  };
+  // The name is not in the menu (a family the registry has not listed yet):
+  // the fonts are asked for once and the menu again (the test with the
+  // reader's own lazy registry holds the requests); then the file.
+  await throughTheFile((h) => {
+    h.settingsList = (list) => list.map((s) => (s.key === 'fontFamily' ? { ...s, options: ['Classic'] } : s));
+  }, ['GET', 'GET']);
+  // The name sits in the built-in font's slot: that slot is never posted.
+  await throughTheFile((h) => {
+    h.settingsList = (list) => list.map((s) => (s.key === 'fontFamily' ? { ...s, options: ['WPCharter'] } : s));
+  }, ['GET']);
+  // The menu is not in the list (the firmware skips a setting that does not
+  // fit in its 512 bytes).
+  await throughTheFile((h) => {
+    h.settingsList = (list) => list.filter((s) => s.key !== 'fontFamily');
+  }, ['GET']);
+  // Said applied, and not.
+  await throughTheFile((h) => { h.fail.settingsPost = 'apply0'; }, ['GET', 'POST']);
+  // Said applied 0, with the file already naming the family (another page
+  // wrote it): the reader has not taken it, whatever the file says.
+  await throughTheFile((h) => { h.fail.settingsPost = 'apply0'; }, ['GET', 'POST'], (h) => {
+    h.state.settings.sdFontFamilyName = 'WPCharter';
+  });
+  // Said applied, and the reader's own record names another family.
+  await throughTheFile((h) => { h.fail.settingsApply = true; }, ['GET', 'POST']);
+  // The list cannot be read (asked for, and refused).
+  await throughTheFile((h) => { h.fail.settingsGet = true; }, ['GET']);
+});
+
+test('has the reader look at the card after an install or a removal', async () => {
+  // CrossNext 2.1.0, seen in the emulator. An upload or a removal through the
+  // web server only marks the reader's font registry, and the settings list,
+  // the font menu, is made from what the registry knew: a family just
+  // installed was not in the menu, and the switch fell to the file. Asked for
+  // its fonts, the reader reads the card again at once, menu and all. (The
+  // fonts it has loaded it swaps later, on its next screen, this ask or not.)
+  // So the fonts are asked for once after either, before the line is said.
+  const h = makeHarness({ lazyRegistry: true });
+  await open(h);
+  const boot = h.state.requests.length;
+  await h.page.getElementById('fx-c-install-WPMono').onclick();
+  assert.match(msgOf(h.page, 'WPMono'), /^Installed in \d+ s\.$/);
+  const ofInstall = h.state.requests.slice(boot);
+  assert.deepEqual(ofInstall.filter((u) => /^\/api\/fonts/.test(u)), ['/api/fonts/upload', '/api/fonts'],
+    'the fonts are asked for once, after the upload that tells the reader');
+  // The menu knows the family when the switch comes: one reading of it.
+  const before = h.state.requests.length;
+  await h.page.getElementById('fx-c-do-WPMono-use').onclick();
+  assert.equal(msgOf(h.page, 'WPMono'), 'Reading font: WPMono.');
+  assert.deepEqual(h.state.requests.slice(before).filter((u) => /^\/api\/(fonts|settings)/.test(u)),
+    ['/api/settings', '/api/settings'], 'the menu once, then the POST');
+  assert.deepEqual(h.state.settingsCalls, [{ method: 'GET' }, { method: 'POST', body: { fontFamily: slotOf(h, 'WPMono') } }]);
+  assert.equal(h.state.writes.length, 0, 'the file is not written');
+
+  // A removal tells the reader the same way: asked once after it, so that the
+  // screen does not find the card changed under it when a book next draws.
+  const from = h.state.requests.length;
+  await h.page.getElementById('fx-r-remove-WPCharter').onclick();
+  assert.equal(saidIn(h.page, 'WPCharter'), 'Removed WPCharter.');
+  assert.deepEqual(h.state.requests.slice(from).filter((u) => /^\/api\/fonts/.test(u)), ['/api/fonts/delete', '/api/fonts']);
+  assert.equal(h.state.knownFamilies.some((f) => f.name === 'WPCharter'), false, 'the reader knows it is gone');
+
+  // When the reader was not told of the upload, asking does not make it know
+  // the family: the switch asks once more all the same, then the setting goes
+  // into the file.
+  const g = makeHarness({ lazyRegistry: true, fail: { upload: true } });
+  await open(g);
+  await g.page.getElementById('fx-c-install-WPMono').onclick();
+  assert.match(msgOf(g.page, 'WPMono'), /^Installed in \d+ s\. Restart the reader to see it\.$/);
+  assert.equal(g.state.knownFamilies.some((f) => f.name === 'WPMono'), false);
+  const at = g.state.requests.length;
+  await g.page.getElementById('fx-c-do-WPMono-use').onclick();
+  assert.equal(msgOf(g.page, 'WPMono'), 'Reading font: WPMono. Restart the reader to apply.');
+  assert.deepEqual(g.state.requests.slice(at).filter((u) => /^\/api\/(fonts|settings)/.test(u)),
+    ['/api/settings', '/api/fonts', '/api/settings']);
+  assert.deepEqual(g.state.settingsCalls, [{ method: 'GET' }, { method: 'GET' }]);
+  assert.equal(g.state.writes.length, 1);
 });
 
 test('goes back to the built-in font through the file', async () => {
@@ -1869,6 +2084,89 @@ test('keeps the Show 40 more button in place while there is more', async () => {
   assert.equal(page.focused[page.focused.length - 1], 'fx-c-row-Extra36');
 });
 
+test('filters by chip, by search over title, description, tags and old names', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const count = () => page.getElementById('fx-count').textContent;
+  const rows = () => [...page.elements.keys()].filter((id) => id.startsWith('fx-c-row-')).map((id) => id.slice('fx-c-row-'.length));
+  const pick = (key) => page.getElementById('fx-chip-' + key).onchange.call(page.getElementById('fx-chip-' + key));
+  const type = (text) => {
+    page.getElementById('fx-search').value = text;
+    return page.getElementById('fx-search').oninput.call(page.getElementById('fx-search'));
+  };
+
+  for (const key of ['all', 'accessibility', 'reading', 'interface', 'mono', 'script', 'display', 'installed']) {
+    assert.equal(page.elements.has('fx-chip-' + key), key !== 'interface' && key !== 'script', 'chip ' + key);
+  }
+  assert.equal(page.getElementById('fx-chip-all').tag, 'input');
+  assert.equal(count(), '49 families');
+
+  await pick('accessibility');
+  assert.deepEqual(rows(), ['Lexend', 'Cartilla', 'WPSuperlegible']);
+  assert.equal(count(), '3 families');
+  assert.equal(page.getElementById('fx-chip-accessibility').checked, true);
+  assert.equal(page.getElementById('fx-chip-all').checked, false);
+  await pick('mono');
+  assert.deepEqual(rows(), ['WPMono']);
+  assert.equal(count(), '1 family');
+  await pick('installed');
+  assert.deepEqual(rows(), ['Lexend', 'WPCharter']);
+  assert.equal(count(), '2 families');
+
+  // A new filter starts again at the first page.
+  await pick('all');
+  await page.getElementById('fx-more').onclick();
+  assert.equal(page.elements.has('fx-more'), false);
+  await pick('reading');
+  assert.equal(page.elements.has('fx-more'), true, '47 reading families: a first page and more');
+  assert.equal(rows().length, 40);
+
+  // The search: every word must be found in the name, the title, the
+  // description, the group, the tags, the former names or the licence.
+  await pick('all');
+  await type('literacy');
+  assert.deepEqual(rows(), ['Cartilla']);
+  await type('andika');
+  assert.deepEqual(rows(), ['Cartilla']);
+  await type('beginning');
+  assert.deepEqual(rows(), ['Cartilla']);
+  await type('hyperlegible');
+  assert.deepEqual(rows(), ['WPSuperlegible']);
+  await type('gpl');
+  assert.deepEqual(rows(), ['WPMono']);
+  // The group is a purpose, as the chips name them: "reading" finds every
+  // family of that group, by its group alone.
+  await type('bulk reading');
+  assert.deepEqual(rows(), Array.from({ length: 40 }, (_, i) => 'Bulk' + (i + 1)));
+  // Every word has to be found, not one of them.
+  await type('mono code');
+  assert.deepEqual(rows(), ['WPMono']);
+  await type('zzz');
+  assert.match(page.getElementById('fx-list').innerHTML, /No font matches 'zzz'\./);
+  assert.equal(count(), '');
+  await page.getElementById('fx-search-clear-2').onclick();
+  assert.equal(page.getElementById('fx-search').value, '');
+  assert.equal(count(), '49 families');
+  // That button went with the line it was in: focus returns to the field.
+  assert.equal(page.focused[page.focused.length - 1], 'fx-search');
+  // The field's own Clear button.
+  await type('code');
+  assert.equal(count(), '1 family');
+  await page.getElementById('fx-search-clear').onclick();
+  assert.equal(page.getElementById('fx-search').value, '');
+  assert.equal(count(), '49 families');
+
+  // A catalogue with nothing tagged has no Accessibility chip, and no chip
+  // for a group it lacks or for a reader family it does not list.
+  const bare = makeHarness({ catalog: { ...CATALOG, families: [fam('Plain'), fam('PlainMono', { group: 'Mono' })] } });
+  await open(bare);
+  for (const key of ['all', 'reading', 'mono']) assert.equal(bare.page.elements.has('fx-chip-' + key), true, 'chip ' + key);
+  for (const key of ['accessibility', 'interface', 'script', 'display', 'installed']) {
+    assert.equal(bare.page.elements.has('fx-chip-' + key), false, 'chip ' + key);
+  }
+});
+
 test('shows a catalogue error with Retry and keeps the search field', async () => {
   const h = makeHarness({ fail: { catalog: true, catalogDevice: true } });
   await open(h);
@@ -1888,6 +2186,87 @@ test('shows a catalogue error with Retry and keeps the search field', async () =
   page.getElementById('fx-search').value = 'gpl';
   await page.getElementById('fx-search').oninput.call(page.getElementById('fx-search'));
   assert.equal(page.getElementById('fx-count').textContent, '1 family');
+});
+
+// A catalogue is anyone's to serve: the box at the end takes the address of
+// another one. So a family is used as it can be, and only that reaches the
+// page and the reader: a name the reader could hold, sizes that are numbers,
+// files named as files, links that are http(s). What cannot be used is left
+// out and counted under the list.
+test('takes each family of a catalogue as it can be used, and says what it left out', async () => {
+  const injected = '6"><img src=x onerror=alert(1)>';
+  const filesOf = (name, pts) => pts.map((pt) => ({ name: name + '_' + pt + '.cpfont', pt, size: 40960 }));
+  const catalog = { ...CATALOG, families: [
+    // A size that is no number is left out of its box; a number written as
+    // text is taken.
+    fam('Half', { sizes: [6, injected, '12', 14], files: filesOf('Half', [6, '12', 14]) }),
+    // A file not named as a file is left out, and a size it alone had.
+    fam('OneFile', { sizes: [12, 14], files: [{ name: '../OneFile_12.cpfont', pt: 12 }].concat(filesOf('OneFile', [14])) }),
+    // Text where a list belongs: none of it, and the family stays.
+    fam('Taggy', { tags: 'dyslexia', previousNames: 'Before', styles: 'regular' }),
+    // A link that is not http(s) is no link: the licence stays as its text.
+    fam('BadLink', { licenseUrl: 'javascript:alert(1)', source: { not: 'text' } }),
+    fam('Plain'),
+    // Left out whole.
+    fam('Evil' + injected, {}),
+    fam('a/b', {}),
+    fam('builtin', {}),
+    fam('StrSizes', { sizes: '6 14' }),
+    fam('NoFiles', { files: 'x' }),
+    null,
+    fam('Half', {}),
+  ] };
+  const h = makeHarness({ catalog });
+  // A family the reader has under the name Taggy's text used to list.
+  h.state.installedFamilies.push({ name: 'Before', sizes: [12], files: [] });
+  await open(h);
+  const page = h.page;
+  const list = page.getElementById('fx-list').innerHTML;
+  const listed = (name) => [...page.elements.keys()].some((id) => id.startsWith('fx-c-') && id.includes(name));
+  assert.doesNotMatch(list, /onerror|<img src=x/, 'nothing of a value that is not one reaches the page');
+  assert.equal(page.getElementById('fx-count').textContent, '5 families · 7 entries of the catalogue could not be used.');
+  assertRow(page, 'fx-c-', 'Half', [6, 12, 14]);
+  assertRow(page, 'fx-c-', 'OneFile', [14]);
+  assert.equal(page.elements.has('fx-c-size-OneFile-12'), false, 'a size whose only file is not named as a file');
+  assertRow(page, 'fx-c-', 'Taggy', PTS);
+  for (const name of ['Evil' + injected, 'a/b', 'builtin', 'StrSizes', 'NoFiles']) {
+    assert.equal(listed(name), false, name + ' is listed');
+  }
+  // Taggy's text tags are no tags: nothing tagged here, so no chip. Its text
+  // list of former names is none either.
+  assert.equal(page.elements.has('fx-chip-accessibility'), false);
+  assert.match(page.getElementById('fx-r-row-Before').innerHTML, /Not in this catalogue\./);
+  assert.equal(page.elements.has('fx-r-replace-Before'), false);
+  const bad = rowHtml(list, 'fx-c-row-BadLink');
+  assert.doesNotMatch(bad, /<a /);
+  assert.doesNotMatch(bad, /javascript:|Source:/);
+  assert.match(bad, /OFL/);
+
+  // What reaches the reader is what was kept: the files named as files.
+  await page.getElementById('fx-c-install-Half').onclick();
+  assert.deepEqual(h.state.downloads.map((d) => [d.url, d.dest]), [
+    ['https://github.com/example/releases/download/fonts/Half_12.cpfont', '/.fonts/Half/Half_12.cpfont'],
+    ['https://objects.example.com/releases/download/fonts/Half_12.cpfont', '/.fonts/Half/Half_12.cpfont'],
+    ['https://github.com/example/releases/download/fonts/Half_14.cpfont', '/.fonts/Half/Half_14.cpfont'],
+    ['https://objects.example.com/releases/download/fonts/Half_14.cpfont', '/.fonts/Half/Half_14.cpfont'],
+  ]);
+  assert.match(msgOf(page, 'Half'), /^Installed in \d+ s\.$/);
+
+  // Said too when the address of another catalogue is saved.
+  h.catalog = { ...catalog, families: catalog.families.slice(0, 8) };
+  page.getElementById('fx-catalog-url').value = RAW + 'catalog/fonts.json';
+  await page.getElementById('fx-catalog-save').onclick();
+  await settle(h);
+  assert.equal(page.getElementById('fx-catalog-msg').textContent,
+    '5 families in this catalogue. 3 entries could not be used.');
+
+  // A catalogue whose file address is not http(s) is no catalogue to install
+  // from: an error, with the way to change it.
+  const k = makeHarness({ catalog: { ...CATALOG, baseUrl: 'ftp://example.com/fonts/' } });
+  await open(k);
+  assert.match(k.page.getElementById('fx-list').innerHTML, /Couldn't load the catalogue \(its file address is not http\(s\)\)\./);
+  assert.equal(k.page.elements.has('fx-retry-catalog'), true);
+  assert.equal(k.page.getElementById('fx-summary').textContent, '4 of 128 families in use');
 });
 
 test('opens the catalogue box after a failure with a custom URL', async () => {
@@ -1916,6 +2295,24 @@ test('uses a custom catalogue URL saved in /.crosspoint/fonts.json', async () =>
   // configuration was read.
   assert.deepEqual(h.state.requests.filter((u) => /\/catalog\/fonts\.json$/.test(u)), [custom]);
   assert.ok(h.state.requests.indexOf('/download?path=%2F.crosspoint%2Ffonts.json') < h.state.requests.indexOf(custom));
+});
+
+// A catalogue that is not one where it counts, its list of families or its
+// file address, is an error with Retry; the panel's last resort is for what
+// else may be thrown, and a page can always be started over.
+test('calls a catalogue that has no list of families an error, with Retry', async () => {
+  const h = makeHarness({ catalog: { version: 1, families: 'not a list' } });
+  await open(h);
+  const page = h.page;
+  assert.match(page.getElementById('fx-list').innerHTML, /Couldn't load the catalogue \(its families are not a list\)\./);
+  assert.equal(page.elements.has('fx-retry-catalog'), true);
+  assert.doesNotMatch(page.getElementById('fx-summary').textContent, /Something went wrong/);
+  // The rest of the panel is not held up by it.
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  h.catalog = CATALOG;
+  await page.getElementById('fx-retry-catalog').onclick();
+  await settle(h);
+  assert.equal(page.getElementById('fx-count').textContent, '49 families');
 });
 
 test('says so when something goes wrong', async () => {
@@ -1985,6 +2382,41 @@ test('saves a custom catalogue URL', async () => {
   assert.equal(page.getElementById('fx-catalog').open, true);
 });
 
+// The rows above are made from the catalogue as much as from the reader: a
+// new catalogue paints them again, and nothing of the old one is left to press.
+test('paints "On your reader" again from the new catalogue', async () => {
+  const custom = RAW + 'catalog/fonts.json';
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const stale = page.getElementById('fx-r-replace-Andika').onclick;
+  assert.equal(page.getElementById('fx-r-sizes-Andika').textContent, '6 · 12 · 14 · 16 · 18 pt');
+  // A catalogue that no longer says Cartilla.
+  h.catalog = { ...CATALOG, families: CATALOG.families.filter((f) => f.name !== 'Cartilla') };
+  page.getElementById('fx-catalog-url').value = custom;
+  await page.getElementById('fx-catalog-save').onclick();
+  await settle(h);
+  const row = page.getElementById('fx-r-row-Andika').innerHTML;
+  assert.match(row, /<strong>Andika<\/strong>/);
+  assert.match(row, /Not in this catalogue\./);
+  assert.doesNotMatch(row, /Cartilla|<img/);
+  assert.equal(page.elements.has('fx-r-replace-Andika'), false);
+  assert.equal(page.elements.has('fx-replace-all'), false);
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  // A press kept from the old catalogue, and made after, does nothing: there
+  // is nothing to replace Andika with.
+  await stale();
+  assert.deepEqual(h.state.downloads, []);
+  assert.deepEqual(h.state.deletes, []);
+  assert.deepEqual(h.state.installedFamilies.find((f) => f.name === 'Andika').sizes, PTS);
+  // One that renames it again brings Replace back.
+  h.catalog = CATALOG;
+  await page.getElementById('fx-catalog-save').onclick();
+  await settle(h);
+  assert.equal(page.getElementById('fx-r-replace-Andika').textContent, 'Replace');
+  assert.match(page.getElementById('fx-r-row-Andika').innerHTML, /the catalogue calls it Cartilla\./);
+});
+
 test('keeps every rule inside the card and off inline styles', async () => {
   const h = makeHarness();
   await open(h);
@@ -2021,6 +2453,95 @@ test('picks the label colour from the host\'s accent', async () => {
   const bare = makeHarness();
   await open(bare);
   assert.equal(bare.page.container.firstElementChild.className, 'fx-root');
+});
+
+test('keeps its colour pairs at 4.5:1 or more', async () => {
+  const source = await readFile(new URL('plugin.js', PAYLOAD), 'utf8');
+  const tokens = (name) => [...source.matchAll(new RegExp(name + ':\\s*(#[0-9a-f]{6})', 'g'))].map((m) => m[1]);
+  const [mutedLight, mutedDark] = tokens('--fx-muted');
+  const [dangerLight, dangerDark] = tokens('--fx-danger');
+  assert.deepEqual([mutedLight, mutedDark], ['#5b6770', '#b0b8bd']);
+  assert.deepEqual([dangerLight, dangerDark], ['#a4262c', '#ff99a4']);
+  // The cards of both hosts, light and dark.
+  for (const colour of [mutedLight, dangerLight]) {
+    for (const card of ['#ffffff', '#fafaf9']) {
+      assert.ok(contrast(colour, card) >= 4.5, `${colour} on ${card} is ${contrast(colour, card).toFixed(1)}:1`);
+    }
+  }
+  for (const colour of [mutedDark, dangerDark]) {
+    for (const card of ['#444444', '#302e2b']) {
+      assert.ok(contrast(colour, card) >= 4.5, `${colour} on ${card} is ${contrast(colour, card).toFixed(1)}:1`);
+    }
+  }
+  // The edge of a field or a chip is a control's outline: 3:1.
+  const fields = tokens('--fx-field');
+  assert.deepEqual(fields, ['#868f97', '#8f979d']);
+  for (const card of ['#ffffff', '#fafaf9']) assert.ok(contrast(fields[0], card) >= 3, `${fields[0]} on ${card} is ${contrast(fields[0], card).toFixed(1)}:1`);
+  for (const card of ['#444444', '#302e2b']) assert.ok(contrast(fields[1], card) >= 3, `${fields[1]} on ${card} is ${contrast(fields[1], card).toFixed(1)}:1`);
+  // The primary button's label is chosen from the accent: near-black on a
+  // light accent, white on a dark one, and each is the readable one of the two.
+  const accent = /--fx-accent:\s*var\(--accent-color,\s*(#[0-9a-f]{6})\)/.exec(source);
+  assert.equal(accent && accent[1], '#6e9a82');
+  assert.match(source, /\.fx-btn-primary\s*\{[^}]*color:\s*#fff/);
+  assert.match(source, /\.fx-light-accent\s+\.fx-btn-primary\s*\{[^}]*color:\s*#111/);
+  assert.ok(contrast('#111111', '#6e9a82') >= 4.5);
+  assert.ok(contrast('#111111', '#6e9a82') > contrast('#ffffff', '#6e9a82'));
+  assert.ok(contrast('#ffffff', '#3d6652') >= 4.5);
+  assert.ok(contrast('#ffffff', '#3d6652') > contrast('#111111', '#3d6652'));
+  // The ring the keyboard gives a filled button is the panel's text colour.
+  // Its label is chosen against the accent, and is the card's own colour in
+  // one scheme or the other: white on a white card, near-black on a dark one.
+  const ring = /#plugin-fonts \.fx-btn-primary:focus-visible \{([^}]*)\}/.exec(source);
+  assert.ok(ring, 'a filled button says what its ring is made of');
+  assert.match(ring[1], /outline-color:\s*var\(--fx-text\)/);
+  // Every other button keeps the ring of its label, which is the text's colour.
+  assert.match(source, /#plugin-fonts \.fx-btn:focus-visible \{[^}]*outline:\s*2px solid currentColor/);
+});
+
+// A licence link sits inline, as tall as its text (20 px) and sometimes as
+// narrow as "OFL" (26 px here, 22 px where the host's type is 14 px): under
+// the 24 px a finger needs. Padding with a negative margin heightens the hit
+// area without moving the line; as a block of its own it can hold a width.
+test('gives its inline links a hit area of 24 px', async () => {
+  const source = await readFile(new URL('plugin.js', PAYLOAD), 'utf8');
+  const rule = /#plugin-fonts \.fx-facts a,\s*#plugin-fonts \.fx-hint a \{([^}]*)\}/.exec(source);
+  assert.ok(rule, 'the rule for the links in the facts and the licence lines');
+  assert.match(rule[1], /display:\s*inline-block/, 'a link that can keep a width of its own');
+  assert.match(rule[1], /min-width:\s*24px/, 'wide enough for "OFL" on a 14 px host');
+  const padding = /padding:\s*(\d+)px (0|\d+px)/.exec(rule[1]);
+  const margin = /margin:\s*-(\d+)px(?:\s+(0|\d+px))?;/.exec(rule[1]);
+  assert.ok(padding, 'padding: <vertical>px <horizontal>px');
+  assert.ok(margin, 'the same margins back, so the line does not move');
+  const px = (v) => parseInt(v, 10);
+  assert.ok(px(padding[1]) + 20 >= 24, `tall enough: ${padding[1]}px + 20px`);
+  assert.equal(padding[1], margin[1]);
+  assert.equal(px(padding[2]), px(margin[2] || '0'));
+});
+
+// The 44 px targets of a phone: by width (the spec's 640 px), and on any
+// touch device, since a tablet or a phone on its side is wider than that.
+test('gives touch devices the 44 px targets at any width', async () => {
+  const source = await readFile(new URL('plugin.js', PAYLOAD), 'utf8');
+  const block = /@media ([^{]*?)\{\s*#plugin-fonts \.fx-btn,\s*#plugin-fonts \.fx-chip,\s*#plugin-fonts \.fx-size,\s*#plugin-fonts summary \{([^}]*)\}/.exec(source);
+  assert.ok(block, 'the block that raises the targets');
+  assert.match(block[1], /max-width:\s*640px/);
+  assert.match(block[1], /\(pointer:\s*coarse\)/, 'a touch device, whatever its width');
+  assert.match(block[2], /min-height:\s*44px/);
+  // "All", on a host whose type is 14 px, is 42 px wide.
+  const width = /#plugin-fonts \.fx-btn,\s*#plugin-fonts \.fx-chip \{([^}]*min-width:\s*44px[^}]*)\}/.exec(source.slice(block.index));
+  assert.ok(width, 'buttons and chips keep a width of 44 px too');
+});
+
+// A chip is a radio in a label. The ring the keyboard gives it goes around the
+// chip, as the ring of a button goes around the button: around the radio alone
+// it is 18 px wide, in the colour of the selected chip's own edge. An engine
+// without :has() keeps the radio its ring.
+test('draws the focus ring of a chip around the whole chip', async () => {
+  const source = await readFile(new URL('plugin.js', PAYLOAD), 'utf8');
+  const block = /@supports selector\(:has\(\*\)\) \{\s*(#plugin-fonts \.fx-chip:has\(input:focus-visible\) \{[^}]*\}\s*#plugin-fonts \.fx-chip input:focus-visible \{[^}]*\})\s*\}/.exec(source);
+  assert.ok(block, 'both rules, inside a query for :has()');
+  assert.match(block[1], /#plugin-fonts \.fx-chip:has\(input:focus-visible\) \{[^}]*outline:\s*2px solid var\(--fx-accent\)/, 'the chip takes the ring every input takes');
+  assert.match(block[1], /#plugin-fonts \.fx-chip input:focus-visible \{[^}]*outline:\s*none/, 'and the radio inside gives its own up');
 });
 
 test('stays within ES2017', async () => {
