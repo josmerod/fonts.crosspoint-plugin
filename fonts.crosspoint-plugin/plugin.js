@@ -641,10 +641,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     } catch (e) {}
     const res = await api.fetchToSd(catalogUrl, CATALOG_CACHE, {});
     if (res.error || (res.status && (res.status < 200 || res.status >= 300))) {
-      throw new Error('catalog download failed (' + (res.status || res.error) + ')');
+      throw new Error('catalogue download failed (' + (res.status || res.error) + ')');
     }
     const r = await fetch('/download?path=' + encodeURIComponent(CATALOG_CACHE));
-    if (!r.ok) throw new Error('catalog readback failed');
+    if (!r.ok) throw new Error('catalogue readback failed');
     return JSON.parse(await r.text());
   }
 
@@ -1219,7 +1219,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         '<p class="fx-text">' + escapeHtml(fam.description || '') + '</p>' +
         previews.map((p) => '<img alt="' + escapeHtml((fam.title || fam.name) + ' at ' + p.pt + ' pt') +
           '" width="480" height="800" loading="lazy" decoding="async" src="' + escapeHtml(rawBase + p.path) + '">').join('') +
-        '<p class="fx-text fx-hint">License: ' + licenseHtml(fam) +
+        '<p class="fx-text fx-hint">Licence: ' + licenseHtml(fam) +
           (fam.source ? ' · Source: ' + escapeHtml(fam.source) : '') + '</p>' +
       '</details>' +
       '</div>';
@@ -1788,14 +1788,14 @@ CrossPoint.registerPlugin(async (container, api) => {
     const url = el('fx-catalog-url').value.trim();
     const say = (text) => { el('fx-catalog-msg').textContent = text; };
     if (url && !/^https?:\/\//.test(url)) {
-      say('Catalog URL must start with http(s)://.');
+      say('Catalogue URL must start with http(s)://.');
       return;
     }
     try {
       const res = await api.writeFile(CONFIG_PATH, b64(JSON.stringify({ catalogUrl: url || DEFAULT_CATALOG_URL })));
       if (res && res.ok === false) throw new Error('write failed');
     } catch (e) {
-      say('Error saving catalog URL: ' + sentence(e.message));
+      say('Error saving catalogue URL: ' + sentence(e.message));
       return;
     }
     catalogUrl = url || DEFAULT_CATALOG_URL;
@@ -1813,7 +1813,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     } catch (e) {
       catalogState = 'error';
       catalogError = e.message;
-      message = 'Error saving catalog URL: ' + sentence(e.message);
+      // The address was written: what failed is the catalogue at it.
+      message = 'Address saved, but its catalogue could not be loaded: ' + sentence(e.message);
     }
     renderCatalogBox(catalogState === 'error');
     renderChips();
