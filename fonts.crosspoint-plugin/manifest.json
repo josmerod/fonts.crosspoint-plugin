@@ -3,7 +3,7 @@
   "title": "Fonts",
   "description": "Browse a catalogue of precompiled .cpfont font families as specimens, filter by purpose or accessibility, install them straight to the SD card and switch the reading font.",
   "author": "José Mejías (josmerod)",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "mount": "settings",
   "compatibility": {
     "firmware_family": ["crosspoint"],
