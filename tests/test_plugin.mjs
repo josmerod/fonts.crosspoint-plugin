@@ -4,6 +4,9 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const PAYLOAD = new URL('../fonts.crosspoint-plugin/', import.meta.url);
+const DEFAULT_CATALOG_URL = 'https://raw.githubusercontent.com/josmerod/cp-fonts/main/catalog/fonts.json';
+const RAW = 'https://raw.githubusercontent.com/example/cp-fonts/main/';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // A family count goes stale as soon as the catalog grows, and the catalog
 // grows without a plugin release. (The 128 installed-family limit is a device
@@ -23,6 +26,7 @@ async function loadPlugin(globals = {}) {
     Uint8Array,
     DataView,
     Map,
+    Set,
     Date,
     Math,
     Array,
@@ -43,27 +47,102 @@ async function loadPlugin(globals = {}) {
   return { render, context };
 }
 
-function fakeDocument(ids) {
-  const elements = Object.fromEntries(ids.map((id) => [id, {
-    id,
-    value: '',
-    textContent: '',
-    innerHTML: '',
-    disabled: false,
-    // Size checkboxes render checked in the real markup; mirror that here so
-    // a test only has to uncheck what it wants to exclude.
-    checked: id.startsWith('fx-size-'),
-    onclick: null,
-    onchange: null,
-    oninput: null,
-  }]));
-  return {
-    elements,
-    getElementById(id) {
-      assert.ok(elements[id], 'unexpected element lookup: ' + id);
-      return elements[id];
-    },
+// A strict fake of the little DOM the plugin uses: ids are looked up, never
+// queried. An element exists from the moment its id is painted into some
+// container's innerHTML until that container is painted again without it, so a
+// handler that reaches for a row that is gone fails here, as it would on the
+// page. Each element keeps its own markup, text painted directly inside it is
+// its text content, and `disabled` and `open` are read from the markup;
+// `checked` is not — the code sets it.
+const MARKUP = Symbol('markup');
+const VOID_TAG = /^(img|input|br|hr|source|wbr|col|area|embed|param|track|meta|link)$/;
+function fakePage() {
+  const elements = new Map();
+  const holding = new Map(); // element -> every id its markup holds
+  const page = { elements, focused: [] };
+  function element(tag, attrs = '') {
+    const has = (name) => new RegExp('\\s' + name + '(?:[\\s=>]|$)').test(attrs);
+    const node = {
+      id: '', tag, value: '', textContent: '',
+      className: (/\sclass="([^"]*)"/.exec(attrs) || ['', ''])[1],
+      disabled: has('disabled'), checked: false, open: has('open'), crossOrigin: has('crossorigin'),
+      onclick: null, onchange: null, oninput: null, onload: null, onerror: null, ontoggle: null,
+      style: { set: [], setProperty(name, value) { this.set.push([name, value]); } },
+      focus() { page.focused.push(node.id); },
+      removeAttribute(name) { if (name === 'crossorigin') this.crossOrigin = false; },
+    };
+    let html = '';
+    node[MARKUP] = (text) => { html += text; };
+    Object.defineProperty(node, 'innerHTML', {
+      get: () => html,
+      set(markup) {
+        html = '';
+        paint(node, String(markup));
+      },
+    });
+    return node;
+  }
+  // What a repaint takes away: the element, and whatever was painted inside it
+  // since (a row's actions are filled in after the row is painted).
+  function forget(ids) {
+    for (const id of ids) {
+      const node = elements.get(id);
+      elements.delete(id);
+      if (node && holding.has(node)) forget(holding.get(node));
+      holding.delete(node);
+    }
+  }
+  function paint(owner, markup) {
+    forget(holding.get(owner) || []);
+    const root = { node: owner, ids: [], element: false };
+    const stack = [root];
+    holding.set(owner, root.ids);
+    const token = /<\/([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)((?:"[^"]*"|[^">])*)>|([^<]+)/gi;
+    let m;
+    while ((m = token.exec(markup))) {
+      const top = stack[stack.length - 1];
+      if (m[4] !== undefined) {
+        top.node[MARKUP](m[4]);
+        if (!top.element) top.node.textContent += m[4];
+      } else if (m[1] !== undefined) {
+        // Closed: the element's whole markup joins what holds it, and it is
+        // known by what it holds, for the day it is painted again.
+        assert.ok(stack.length > 1, 'a closing tag with nothing to close: ' + m[0]);
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        parent.node[MARKUP](top.open + top.node.innerHTML + m[0]);
+        parent.ids.push(...top.ids);
+        holding.set(top.node, top.ids);
+      } else {
+        top.element = true;
+        const node = element(m[2], m[3]);
+        const idAttr = /\sid="([^"]+)"/.exec(m[3]);
+        if (idAttr) {
+          assert.ok(!elements.has(idAttr[1]), 'id painted twice: ' + idAttr[1]);
+          node.id = idAttr[1];
+          elements.set(idAttr[1], node);
+          top.ids.push(idAttr[1]);
+        }
+        node.parentNode = top.node;
+        if (VOID_TAG.test(m[2])) top.node[MARKUP](m[0]);
+        else stack.push({ node, ids: [], element: false, open: m[0] });
+      }
+    }
+    assert.equal(stack.length, 1, 'an element left open in the markup');
+  }
+  page.getElementById = (id) => {
+    assert.ok(elements.has(id), 'unexpected element lookup: ' + id);
+    return elements.get(id);
   };
+  // A canvas only when a test puts one there: what a page without it gets.
+  page.createElement = (tag) => {
+    if (tag !== 'canvas' || !page.canvas) throw new Error('no ' + tag + ' here');
+    return page.canvas;
+  };
+  // The plugin's card, and the first element it paints inside it.
+  page.container = element('div');
+  page.container.firstElementChild = { className: '' };
+  return page;
 }
 
 function response({ status = 200, json, body = new ArrayBuffer(0), text = '' } = {}) {
@@ -76,45 +155,80 @@ function response({ status = 200, json, body = new ArrayBuffer(0), text = '' } =
   };
 }
 
-const fam = (name, files, extra = {}) => ({
-  name, title: name, description: name + ' desc', license: 'OFL',
-  licenseUrl: 'https://raw.githubusercontent.com/example/cp-fonts/main/licenses/' + name + '-OFL.txt',
-  styles: ['regular', 'bold'], sizes: files.map((f) => f.pt), files,
-  previews: [{ pt: 14, path: `previews/${name}-14.png` }], totalBytes: 3,
+const PTS = [6, 12, 14, 16, 18];
+const fam = (name, extra = {}) => ({
+  name, title: name, description: name + ', rasterized.', license: 'OFL', group: 'Reading',
+  licenseUrl: RAW + 'licenses/' + name + '-OFL.txt',
+  styles: ['regular', 'bold'], sizes: PTS.slice(),
+  // 40 KB at 6 pt, 200 KB at 18 pt.
+  files: PTS.map((pt, i) => ({ name: name + '_' + pt + '.cpfont', pt, size: (i + 1) * 40960, crc32: i + 1 })),
+  previews: [{ pt: 14, path: 'previews/' + name + '-14.png' }],
+  source: 'Unmodified Fonts/' + name,
   ...extra,
 });
 
+// 49 families: six with something to test in each, then enough to fill a
+// second page.
 const CATALOG = {
   version: 1,
   baseUrl: 'https://github.com/example/releases/download/fonts/',
-  rawBase: 'https://raw.githubusercontent.com/example/cp-fonts/main/',
+  rawBase: RAW,
   families: [
-    fam('WPCharter', [
-      { name: 'WPCharter_6.cpfont', pt: 6, size: 100, crc32: 1 },
-      { name: 'WPCharter_14.cpfont', pt: 14, size: 200, crc32: 2 },
-    ], { group: 'Reading' }),
-    fam('WPIlliterata', [
-      { name: 'WPIlliterata_6.cpfont', pt: 6, size: 100, crc32: 3 },
-      { name: 'WPIlliterata_14.cpfont', pt: 14, size: 200, crc32: 4 },
-    ], { group: 'Interface', license: 'GPL' }),
+    fam('Lexend', {
+      description: 'Lexend, rasterized: a sans made for reading proficiency.', tags: ['dyslexia'],
+      previews: [{ pt: 6, path: 'previews/Lexend-6.png' }, { pt: 14, path: 'previews/Lexend-14.png' }],
+    }),
+    fam('Cartilla', { description: "Cartilla, rasterized: SIL's face for beginning readers.", tags: ['literacy'], previousNames: ['Andika'] }),
+    fam('WPMono', { title: 'WP Mono', description: 'WPMono, rasterized: monospace for code.', license: 'GPL', group: 'Mono' }),
+    fam('WPSuperlegible', {
+      title: 'Atkinson Hyperlegible Mono',
+      description: "A monospace face inspired by the Braille Institute's sans for low vision.",
+      tags: ['low-vision'], previews: [{ pt: 6, path: 'previews/WPSuperlegible-6.png' }],
+    }),
+    fam('WPCharter', { title: 'Charter (XCharter)', description: 'WPCharter, rasterized: Charter for long texts.' }),
+    fam('Displayia', { description: 'Displayia, rasterized: a display face.', group: 'Display' }),
+    ...Array.from({ length: 43 }, (_, i) => fam('Bulk' + (i + 1), { title: 'Bulk ' + (i + 1) })),
   ],
 };
 
-const IDS = ['fx-status', 'fx-list', 'fx-active', 'fx-set-active', 'fx-search', 'fx-license',
-  'fx-catalog-url', 'fx-catalog-save'];
-for (const name of ['WPCharter', 'WPIlliterata']) {
-  IDS.push('fx-install-' + name, 'fx-remove-' + name, 'fx-size-' + name + '-6', 'fx-size-' + name + '-14',
-    'fx-preview-' + name, 'fx-previews-' + name, 'fx-all-' + name, 'fx-none-' + name, 'fx-row-' + name);
-}
-
-function makeHarness({ configText = '', settingsText = '{"fontPointSize":12,"sdFontFamilyName":"WPCharter"}' } = {}) {
-  const document = fakeDocument(IDS);
-  const installedFamilies = [{ name: 'WPCharter', sizes: [6], files: [] }];
-  const writes = [];
-  const downloads = [];
-  const deletes = [];
-  const uploads = [];
-  const mkdirs = [];
+function makeHarness({ configText = '', catalog = CATALOG, fail = {}, maxFamilies = 128, lazyRegistry = false } = {}) {
+  const page = fakePage();
+  const state = {
+    // Four families: two in the catalogue, one the catalogue renamed, one unknown.
+    installedFamilies: [
+      { name: 'Lexend', sizes: [12, 14], files: [] },
+      { name: 'WPCharter', sizes: [12, 14], files: [] },
+      { name: 'Andika', sizes: PTS.slice(), files: [] },
+      { name: 'MyFont', sizes: [14], files: [] },
+    ],
+    settings: { fontPointSize: 12, sdFontFamilyName: 'Lexend' },
+    settingsCalls: [],
+    requests: [],
+    writes: [],
+    downloads: [],
+    deletes: [],
+    uploads: [],
+    mkdirs: [],
+    order: [],
+    // What the reader's registry knew at its last look (see menuFamilies), and
+    // whether it was told the card changed since.
+    knownFamilies: null,
+    registryDirty: false,
+  };
+  state.knownFamilies = state.installedFamilies.slice();
+  const h = { page, state, fail, maxFamilies, lazyRegistry, pending: 0, block: false, waiters: [], blockSd: false, sdWaiters: [] };
+  h.release = () => { h.block = false; for (const w of h.waiters.splice(0)) w(); };
+  h.releaseSd = () => { h.blockSd = false; for (const w of h.sdWaiters.splice(0)) w(); };
+  // What GET /api/settings answers: the reading font is an index into the
+  // font menu, whose first entry is the built-in font. The menu is the
+  // reader's registry; with `lazyRegistry` it is the firmware's own (CrossNext
+  // 2.1.0), which discovers a family written to the card since its last look
+  // only when its font list is asked for or when its screen next loads a font.
+  const menuFamilies = () => (h.lazyRegistry ? state.knownFamilies : state.installedFamilies);
+  const settingsList = () => [
+    { key: 'fontPointSize', type: 'value', value: 12, min: 6, max: 18, step: 1 },
+    { key: 'fontFamily', type: 'enum', value: 0, options: ['Classic', ...menuFamilies().map((f) => f.name)] },
+  ];
   const api = {
     async relay(method, url) {
       assert.equal(method, 'HEAD');
@@ -124,13 +238,29 @@ function makeHarness({ configText = '', settingsText = '{"fontPointSize":12,"sdF
       return { status: 200, body: '', headers: [] };
     },
     async writeFile(path, dataB64) {
-      writes.push({ path, data: Buffer.from(dataB64, 'base64').toString('utf8') });
-      return { ok: true, bytes: dataB64.length };
+      state.writes.push({ path, data: Buffer.from(dataB64, 'base64').toString('utf8') });
+      return h.fail.write ? { ok: false } : { ok: true, bytes: dataB64.length };
     },
     async fetchToSd(url, dest) {
-      downloads.push({ url, dest });
-      if (url.includes('github.com/example')) return { status: 502, error: 'download failed' };
-      installedFamilies.push({ name: dest.split('/')[2], sizes: [14], files: [] });
+      state.downloads.push({ url, dest });
+      if (h.blockSd) await new Promise((resolve) => h.sdWaiters.push(resolve));
+      const isCatalog = /\/catalog\/fonts\.json$/.test(url);
+      // What the reader was asked, in order: a file at its first address, a
+      // folder, a removal.
+      if (!isCatalog && !url.includes('objects.example.com')) state.order.push('download ' + dest.split('/').pop());
+      const fails = h.fail.fetchToSd || (h.fail.catalogDevice && isCatalog) || url.includes('github.com/example') ||
+        (h.fail.downloadFile && h.fail.downloadFile.test(dest));
+      if (fails) {
+        return { status: 502, error: 'download failed' };
+      }
+      if (!isCatalog) {
+        // What the reader lists afterwards: the file is on the card.
+        const [, , family, file] = dest.split('/');
+        const pt = Number(/_(\d+)\.cpfont$/.exec(file)[1]);
+        const entry = state.installedFamilies.find((f) => f.name === family);
+        if (!entry) state.installedFamilies.push({ name: family, sizes: [pt], files: [] });
+        else if (entry.sizes.indexOf(pt) < 0) entry.sizes.push(pt);
+      }
       return { status: 200, bytes: 1000, complete: true };
     },
   };
@@ -139,35 +269,170 @@ function makeHarness({ configText = '', settingsText = '{"fontPointSize":12,"sdF
     append(k, v, name) { this.entries[k] = { value: v, name }; }
   }
   class FakeBlob { constructor(parts) { this.parts = parts; } }
-  async function fetch(url, options = {}) {
-    // Any catalog URL (default cp-fonts or the custom one) serves the fixture.
-    if (url.startsWith('https://raw.githubusercontent.com/') && url.endsWith('/catalog/fonts.json')) return response({ json: CATALOG });
+  async function route(url, options = {}) {
+    // Any catalogue URL (the default, a custom one) serves the fixture.
+    if (/^https?:\/\/.+\/catalog\/fonts\.json$/.test(url)) {
+      if (h.fail.catalogReject) throw new Error('TypeError: Failed to fetch');
+      return h.fail.catalog ? response({ status: 503 }) : response({ json: h.catalog });
+    }
     if (url === '/mkdir') {
-      // Recorded in order alongside downloads so the test can assert that the
+      // Recorded in order alongside downloads so a test can assert that the
       // folder is created before the first font download (an assert here
       // would be swallowed by the plugin's tolerant ensureFamilyDir).
       const form = new URLSearchParams(options.body);
-      mkdirs.push({ name: form.get('name'), path: form.get('path'), afterDownloads: downloads.length });
+      state.mkdirs.push({ name: form.get('name'), path: form.get('path'), afterDownloads: state.downloads.length });
+      state.order.push('mkdir ' + form.get('name'));
       return response({ status: 400, text: 'Folder already exists' });
     }
+    if (url.startsWith('/api/settings')) {
+      if ((options.method || 'GET') === 'GET') {
+        state.settingsCalls.push({ method: 'GET' });
+        if (h.fail.settingsGet) return response({ status: 500 });
+        return response({ json: h.settingsList ? h.settingsList(settingsList()) : settingsList() });
+      }
+      // The reader takes a JSON body only: any other content is refused
+      // before it is read (CrossNext 2.1.0, handlePostSettings).
+      const type = ((options.headers || {})['Content-Type'] || '').split(';')[0].trim().toLowerCase();
+      if (type !== 'application/json') return response({ status: 400, text: 'Missing JSON body' });
+      const body = JSON.parse(options.body);
+      state.settingsCalls.push({ method: 'POST', body });
+      state.order.push('post settings');
+      if (h.fail.settingsPost === 'apply0') return response({ text: 'Applied 0 setting(s)' });
+      if (h.fail.settingsPost === 'status') return response({ status: 500 });
+      // settingsApply: the firmware says it applied, and did not.
+      if (!h.fail.settingsApply) {
+        for (const [key, index] of Object.entries(body)) {
+          if (key === 'fontFamily') state.settings.sdFontFamilyName = settingsList().find((s) => s.key === 'fontFamily').options[index];
+        }
+      }
+      return response({ text: 'Applied ' + Object.keys(body).length + ' setting(s)' });
+    }
     if (url.startsWith('/api/fonts/upload')) {
-      uploads.push({ family: options.body.entries.family.value, file: options.body.entries.file.name });
+      state.uploads.push({ family: options.body.entries.family.value, file: options.body.entries.file.name });
+      if (h.fail.upload) return response({ status: 500 });
+      state.registryDirty = true;
       return response({ json: { ok: true } });
     }
-    if (url.startsWith('/api/fonts') && !url.includes('/delete')) return response({ json: { families: installedFamilies, maxFamilies: 128 } });
     if (url.startsWith('/api/fonts/delete')) {
-      deletes.push(JSON.parse(options.body).family);
+      const family = JSON.parse(options.body).family;
+      state.deletes.push(family);
+      state.order.push('delete ' + family);
+      // A family in particular can be the one the reader refuses.
+      const refuses = h.fail.delete instanceof RegExp ? h.fail.delete.test(family) : h.fail.delete;
+      if (refuses) return response({ status: 500, json: { error: 'Delete failed' } });
+      state.installedFamilies = state.installedFamilies.filter((f) => f.name !== family);
+      state.registryDirty = true;
       return response({ json: { ok: true } });
     }
-    if (url.startsWith('/download?path=%2F.crosspoint%2Fsettings.json')) return response({ text: settingsText });
+    if (url.startsWith('/api/fonts')) {
+      if (h.fail.fontsReject) throw new Error('TypeError: Failed to fetch');
+      // Asked for its fonts, the reader looks at the card again if it was told
+      // it changed (refreshIfDirty in handleFontList).
+      if (h.lazyRegistry && state.registryDirty) {
+        state.knownFamilies = state.installedFamilies.slice();
+        state.registryDirty = false;
+      }
+      return h.fail.fonts ? response({ status: 500 }) : response({ json: { families: state.installedFamilies, maxFamilies: h.maxFamilies } });
+    }
+    if (url.startsWith('/download?path=%2F.crosspoint%2Ffonts-catalog.json')) return response({ text: JSON.stringify(catalog) });
+    if (url.startsWith('/download?path=%2F.crosspoint%2Fsettings.json')) {
+      return h.fail.settingsFile ? response({ status: 500 }) : response({ text: JSON.stringify(state.settings) });
+    }
     if (url.startsWith('/download?path=%2F.crosspoint%2Ffonts.json')) return response({ text: configText });
     if (url.startsWith('/download?path=%2F.fonts%2F')) {
       return response({ body: new Uint8Array([0x43, 0x50, 0x46, 0x4f, 0x4e, 0x54, 0, 0]).buffer });
     }
     throw new Error('unexpected fetch: ' + url);
   }
-  return { document, api, fetch, FormData: FakeFormData, Blob: FakeBlob,
-    state: { installedFamilies, writes, downloads, deletes, uploads, mkdirs } };
+  async function fetch(url, options = {}) {
+    h.pending++;
+    try {
+      if (h.block) await new Promise((resolve) => h.waiters.push(resolve));
+      // A request in particular can be held, by a test's own rule.
+      if (h.hold && h.hold(url, options)) await new Promise((resolve) => h.waiters.push(resolve));
+      state.requests.push(url);
+      return await route(url, options);
+    } finally {
+      h.pending--;
+    }
+  }
+  // The same object the gates read, so that a test's `h.block` is this one. The
+  // catalogue a test can change under the panel (`h.catalog`).
+  return Object.assign(h, { api, fetch, FormData: FakeFormData, Blob: FakeBlob, catalog });
+}
+
+// Waits until no request is pending and none starts in the next 5 ms. The
+// plugin chains its requests without timers, so a quiet spell means it is done.
+async function settle(h) {
+  const start = Date.now();
+  for (;;) {
+    await sleep(5);
+    if (h.pending === 0) return;
+    if (Date.now() - start > 2000) throw new Error('the plugin did not settle: ' + h.pending + ' request(s) pending');
+  }
+}
+
+// Renders the plugin into the harness and waits for its boot to finish.
+async function open(h, globals = {}) {
+  const { render } = await loadPlugin({ document: h.page, fetch: h.fetch, FormData: h.FormData, Blob: h.Blob, ...globals });
+  const done = render(h.page.container, h.api);
+  await settle(h);
+  return done;
+}
+
+// Every id one row always paints (Remove and Use depend on the state).
+function rowIds(prefix, name, sizes = []) {
+  const parts = prefix === 'fx-c-'
+    ? ['row', 'state', 'actions', 'install', 'sizes', 'sizesum', 'preset-reader', 'preset-all', 'more', 'msgrow', 'msg', 'ops']
+    : ['row', 'actions', 'msgrow', 'msg', 'ops'].concat(name === 'builtin' ? [] : ['sizes']);
+  return parts.map((part) => prefix + part + '-' + name)
+    .concat(prefix === 'fx-c-' ? sizes.map((pt) => prefix + 'size-' + name + '-' + pt) : []);
+}
+
+function assertRow(page, prefix, name, sizes) {
+  for (const id of rowIds(prefix, name, sizes)) {
+    assert.ok(page.elements.has(id), id + ' is not painted');
+  }
+}
+
+// The markup of one row, cut out of the section that holds it.
+function rowHtml(html, id) {
+  const at = html.indexOf('id="' + id + '"');
+  assert.ok(at >= 0, id + ' is not painted');
+  const start = html.lastIndexOf('<div ', at);
+  const end = html.indexOf('<div class="fx-row', at);
+  return html.slice(start, end < 0 ? undefined : end);
+}
+
+// Every selector of a stylesheet, through its at-rules.
+function selectorsOf(css) {
+  const out = [];
+  let depth = 0;
+  let buffer = '';
+  for (const ch of css.replace(/\/\*[\s\S]*?\*\//g, '')) {
+    if (ch === '{') {
+      if (depth > 0 || !buffer.trim().startsWith('@')) out.push(...buffer.split(',').map((s) => s.trim()).filter(Boolean));
+      depth++;
+      buffer = '';
+    } else if (ch === '}') {
+      depth--;
+      buffer = '';
+    } else {
+      buffer += ch;
+    }
+  }
+  return out;
+}
+
+// WCAG relative luminance of a `#rrggbb` colour, and the contrast of two.
+function luminance(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const lin = (v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
+function contrast(a, b) {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
 }
 
 test('manifest follows the Plugin Hub contract', async () => {
@@ -260,83 +525,257 @@ test('DETAILS renders cleanly through the Plugin Hub converter', async () => {
   assert.doesNotMatch(source, STALE_FAMILY_COUNT, 'family count that goes stale');
 });
 
-test('installs selected sizes, refreshes the registry in place, sets the active family, removes', async () => {
+test('paints the skeleton and returns before any request is answered', async () => {
   const h = makeHarness();
-  const { render } = await loadPlugin({ document: h.document, fetch: h.fetch, FormData: h.FormData, Blob: h.Blob });
-  await render({ innerHTML: '' }, h.api);
-
-  assert.match(h.document.elements['fx-status'].textContent, /2 families available/);
-  assert.equal(h.document.elements['fx-active'].value, 'WPCharter');
-  assert.equal(h.document.elements['fx-catalog-url'].value, 'https://raw.githubusercontent.com/josmerod/cp-fonts/main/catalog/fonts.json');
-  const listHtml = h.document.elements['fx-list'].innerHTML;
-  assert.match(listHtml, /<strong>Reading<\/strong> · 1/);
-  assert.match(listHtml, /<strong>Interface<\/strong> · 1/);
-  assert.match(listHtml, /id="fx-row-WPCharter"/);
-  assert.match(listHtml, /Installed 1\/2/);
-
-  // Previews are lazy.
-  assert.equal(h.document.elements['fx-previews-WPIlliterata'].innerHTML, '');
-  await h.document.elements['fx-preview-WPIlliterata'].onclick();
-  assert.match(h.document.elements['fx-previews-WPIlliterata'].innerHTML, /previews\/WPIlliterata-14\.png/);
-
-  // License filter.
-  h.document.elements['fx-license'].value = 'GPL';
-  await h.document.elements['fx-license'].onchange();
-  assert.doesNotMatch(h.document.elements['fx-list'].innerHTML, /fx-install-WPCharter/);
-  h.document.elements['fx-license'].value = '';
-  await h.document.elements['fx-license'].onchange();
-
-  // Install only the checked size.
-  h.document.elements['fx-size-WPIlliterata-6'].checked = false;
-  const listBefore = h.document.elements['fx-list'].innerHTML;
-  await h.document.elements['fx-install-WPIlliterata'].onclick();
-  assert.deepEqual(h.state.mkdirs, [
-    { name: '.fonts', path: '/', afterDownloads: 0 },
-    { name: 'WPIlliterata', path: '/.fonts', afterDownloads: 0 },
-  ]);
-  // Direct fetch fails on the redirecting URL; the relay resolves; retry succeeds.
-  assert.equal(h.state.downloads.length, 2);
-  assert.equal(h.state.downloads[1].url, 'https://objects.example.com/releases/download/fonts/WPIlliterata_14.cpfont');
-  assert.equal(h.state.downloads[1].dest, '/.fonts/WPIlliterata/WPIlliterata_14.cpfont');
-  assert.deepEqual(h.state.uploads, [{ family: 'WPIlliterata', file: 'WPIlliterata_14.cpfont' }]);
-  assert.match(h.document.elements['fx-status'].textContent, /Installed WPIlliterata \(1 sizes?\)/);
-
-  // Row updated in place; the list (and its collapsed groups) is NOT rebuilt.
-  assert.equal(h.document.elements['fx-install-WPIlliterata'].textContent, 'Reinstall');
-  assert.equal(h.document.elements['fx-install-WPIlliterata'].disabled, false);
-  assert.equal(h.document.elements['fx-list'].innerHTML, listBefore);
-  assert.match(h.document.elements['fx-row-WPIlliterata'].innerHTML, /Installed 1\/2/);
-
-  // Active family: settings.json rewritten, other keys preserved.
-  h.document.elements['fx-active'].value = 'WPIlliterata';
-  await h.document.elements['fx-set-active'].onclick();
-  const settingsWrite = h.state.writes.find((w) => w.path === '/.crosspoint/settings.json');
-  const saved = JSON.parse(settingsWrite.data);
-  assert.equal(saved.sdFontFamilyName, 'WPIlliterata');
-  assert.equal(saved.fontPointSize, 12);
-
-  await h.document.elements['fx-remove-WPIlliterata'].onclick();
-  assert.deepEqual(h.state.deletes, ['WPIlliterata']);
+  h.block = true;
+  const page = h.page;
+  const { render } = await loadPlugin({ document: page, fetch: h.fetch, FormData: h.FormData, Blob: h.Blob });
+  const painted = render(page.container, h.api).then(() => 'rendered');
+  assert.equal(await Promise.race([painted, sleep(30).then(() => 'pending')]), 'rendered');
+  assert.equal(page.getElementById('fx-summary').textContent, 'Loading…');
+  assert.match(page.container.innerHTML, /<h2>Fonts<\/h2>/);
+  assert.match(page.container.innerHTML, /<h3 class="fx-h3">On your reader<\/h3>/);
+  assert.match(page.container.innerHTML, /<h3 class="fx-h3">Add a font<\/h3>/);
+  assert.match(page.getElementById('fx-reader').innerHTML, /fx-skeleton/);
+  assert.match(page.getElementById('fx-list').innerHTML, /fx-skeleton/);
+  // The search field is there from the start, with a label of its own.
+  assert.equal(page.getElementById('fx-search').tag, 'input');
+  assert.match(page.container.innerHTML, /<label for="fx-search">/);
+  h.release();
+  await settle(h);
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
 });
 
-test('uses a custom catalog URL saved in /.crosspoint/fonts.json', async () => {
-  const custom = 'https://raw.githubusercontent.com/example/cp-fonts/main/catalog/fonts.json';
+// A preview page for the fake canvas: paper everywhere but on the rows of
+// each band, which carry ink.
+function fakeCanvas(bands, { paper = 255, ink = 0 } = {}) {
+  const canvas = {
+    width: 0, height: 0, drawn: null,
+    getContext: () => ({
+      drawImage(...args) { canvas.drawn = args; },
+      getImageData(x, y, w, h) {
+        const data = new Uint8ClampedArray(w * h * 4);
+        for (let row = 0; row < h; row++) {
+          const value = bands.some(([from, to]) => row >= from && row <= to) ? ink : paper;
+          for (let col = 0; col < w; col++) {
+            const at = (row * w + col) * 4;
+            data[at] = data[at + 1] = data[at + 2] = value;
+            data[at + 3] = 255;
+          }
+        }
+        return { data, width: w, height: h };
+      },
+    }),
+  };
+  return canvas;
+}
+
+// The line pitch of a rasterized page is the font's (32 px in Charter, 44 in
+// Illiterata), so no one crop ends after the second line for every family: it
+// is read from the page. The rows measured below are those of published pages.
+test('crops each specimen to its first two lines, read from the page', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const img = page.getElementById('fx-c-img-Lexend');
+  assert.equal(img.tag, 'img');
+  assert.equal(img.crossOrigin, true, 'asked for with CORS, so that its pixels can be read');
+  assert.equal(page.elements.has('fx-c-img-WPSuperlegible'), false, 'no 14 pt page, no specimen');
+  const box = { className: 'fx-specimen', style: { set: [], setProperty(name, value) { this.set.push([name, value]); } } };
+  img.parentNode = box;
+  Object.assign(img, { naturalWidth: 480, naturalHeight: 800 });
+  const crop = (bands, options) => {
+    page.canvas = fakeCanvas(bands, options);
+    const before = box.style.set.length;
+    img.onload.call(img);
+    return box.style.set.length > before ? box.style.set[box.style.set.length - 1] : null;
+  };
+
+  // Two lines, then the next paragraph: the crop ends in the blank between.
+  assert.deepEqual(crop([[17, 43], [49, 75], [97, 123]]), ['--fx-crop', '17.9%']);
+  // Only the top of the page is read, unscaled.
+  const [image, sx, sy, sw, sh, dx, dy, dw, dh] = page.canvas.drawn;
+  assert.equal(image, img);
+  assert.deepEqual([sx, sy, dx, dy], [0, 0, 0, 0]);
+  assert.deepEqual([sw, sh], [dw, dh]);
+  assert.equal(sw, page.canvas.width);
+  assert.ok(sh <= img.naturalHeight);
+  assert.equal(box.className, 'fx-specimen fx-fitted');
+  // A wide line pitch: the blank between the two lines is not the end of them.
+  assert.deepEqual(crop([[26, 54], [70, 98], [134, 162]]), ['--fx-crop', '22.7%']);
+  // Lines whose ink touches (a tall face): the first blank after two lines' worth.
+  assert.deepEqual(crop([[15, 73], [89, 225]]), ['--fx-crop', '17.0%']);
+  // A pangram in three lines ends after the third, in blank paper.
+  assert.deepEqual(crop([[15, 44], [47, 74], [79, 105], [127, 153]]), ['--fx-crop', '24.2%']);
+  // Ink is what stands out from the paper, whatever either is.
+  assert.deepEqual(crop([[17, 43], [49, 75], [97, 123]], { paper: 200, ink: 40 }), ['--fx-crop', '17.9%']);
+  assert.equal(box.className, 'fx-specimen fx-fitted', 'fitted once');
+
+  // Nothing to read the crop from: the default stays.
+  assert.equal(crop([]), null);
+  page.canvas = null;   // no canvas, tainted pixels, a broken image
+  const before = box.style.set.length;
+  img.onload.call(img);
+  assert.equal(box.style.set.length, before);
+  assert.equal(box.className, 'fx-specimen fx-fitted');
+
+  // A host without CORS headers refuses the first load: the image is asked
+  // for again the plain way, once, and keeps the default crop.
+  const plain = page.getElementById('fx-c-img-Cartilla');
+  const url = 'https://raw.githubusercontent.com/example/cp-fonts/main/previews/Cartilla-14.png';
+  let loads = 0;
+  Object.defineProperty(plain, 'src', { get: () => url, set: (value) => { loads++; assert.equal(value, url); } });
+  plain.onerror.call(plain);
+  assert.equal(plain.crossOrigin, false);
+  assert.equal(loads, 1);
+  plain.onerror.call(plain);
+  assert.equal(loads, 1, 'not a loop');
+});
+
+// Every reader row, in the order they are painted.
+function readerRows(page) {
+  return [...page.elements.keys()].filter((id) => id.startsWith('fx-r-row-')).map((id) => id.slice('fx-r-row-'.length));
+}
+
+// The sizes box of a catalogue row: what is ticked, its summary, its primary
+// button, and what ticking a box does.
+const boxIs = (page, name, pt) => page.getElementById('fx-c-size-' + name + '-' + pt).checked;
+const ticked = (page, name, sizes) => sizes.filter((pt) => boxIs(page, name, pt));
+const summaryOf = (page, name) => page.getElementById('fx-c-sizesum-' + name).textContent;
+const primaryOf = (page, name) => {
+  const button = page.getElementById('fx-c-install-' + name);
+  return [button.textContent, button.disabled];
+};
+async function tick(page, name, pt, on) {
+  const box = page.getElementById('fx-c-size-' + name + '-' + pt);
+  box.checked = on;
+  await box.onchange.call(box);
+}
+const pickChip = (page, key) => page.getElementById('fx-chip-' + key).onchange.call(page.getElementById('fx-chip-' + key));
+
+// What a catalogue row says in its message line.
+const msgOf = (page, name) => page.getElementById('fx-c-msg-' + name).textContent;
+// Lets one blocked download through, then waits for the next to be waiting.
+async function step(h) {
+  for (let i = 0; !h.sdWaiters.length; i++) {
+    assert.ok(i < 400, 'no download started');
+    await sleep(5);
+  }
+  h.sdWaiters.shift()();
+  await settle(h);
+}
+
+// What a reader row says in its message line.
+const saidIn = (page, name) => page.getElementById('fx-r-msg-' + name).textContent;
+const buttonsIn = (page, prefix, name) => [...page.elements.keys()].filter((id) => id.startsWith(prefix + 'do-' + name + '-'));
+
+// The slot a family's name sits at in the font menu: the built-in font's, then
+// the reader's families in its order.
+const slotOf = (h, name) => 1 + h.state.installedFamilies.findIndex((f) => f.name === name);
+
+// --- Replace ---------------------------------------------------------------
+
+// 128 families on the reader, Andika among them.
+const atTheLimit = (h) => {
+  h.state.installedFamilies = h.state.installedFamilies.concat(
+    Array.from({ length: 124 }, (_, i) => ({ name: 'Family' + String(i + 1).padStart(3, '0'), sizes: [12], files: [] })));
+};
+
+// A catalogue in which Cartilla replaced three families.
+const renamedThree = () => renamedBy('Andika', 'Lato', 'Lato2');
+// ... or four.
+const renamedFour = () => renamedBy('Andika', 'Lato', 'Lato2', 'Lato3');
+function renamedBy(...names) {
+  return {
+    ...CATALOG,
+    families: CATALOG.families.map((f) => (f.name === 'Cartilla' ? { ...f, previousNames: names } : f)),
+  };
+}
+const withLatos = (h, names = ['Lato', 'Lato2']) => {
+  for (const name of names) h.state.installedFamilies.push({ name, sizes: [12], files: [] });
+};
+// Waits until a request is held by a test's rule.
+async function held(h) {
+  for (let i = 0; !h.waiters.length; i++) {
+    assert.ok(i < 400, 'nothing was held');
+    await sleep(5);
+  }
+}
+// The files asked for, once each.
+const filesAsked = (h) => h.state.downloads.map((d) => d.dest.split('/').pop()).filter((f, i, all) => all.indexOf(f) === i);
+
+test('opens the catalogue box after a failure with a custom URL', async () => {
+  const custom = RAW + 'catalog/fonts.json';
+  const h = makeHarness({ configText: JSON.stringify({ catalogUrl: custom }), fail: { catalog: true, catalogDevice: true } });
+  await open(h);
+  assert.equal(h.page.getElementById('fx-catalog').open, true);
+  assert.equal(h.page.getElementById('fx-catalog-url').value, custom);
+});
+
+test('loads the catalogue through the device when the browser cannot', async () => {
+  const h = makeHarness({ fail: { catalogReject: true } });
+  await open(h);
+  assert.deepEqual(h.state.downloads, [{ url: DEFAULT_CATALOG_URL, dest: '/.crosspoint/fonts-catalog.json' }]);
+  assert.equal(h.page.getElementById('fx-count').textContent, '49 families');
+});
+
+test('uses a custom catalogue URL saved in /.crosspoint/fonts.json', async () => {
+  const custom = RAW + 'catalog/fonts.json';
   const h = makeHarness({ configText: JSON.stringify({ catalogUrl: custom }) });
-  const { render } = await loadPlugin({ document: h.document, fetch: h.fetch, FormData: h.FormData, Blob: h.Blob });
-  await render({ innerHTML: '' }, h.api);
-  assert.equal(h.document.elements['fx-catalog-url'].value, custom);
+  await open(h);
+  assert.equal(h.page.getElementById('fx-catalog-url').value, custom);
+  assert.equal(h.page.getElementById('fx-catalog-msg').textContent, '');
+  assert.equal(h.page.getElementById('fx-count').textContent, '49 families');
+  // The catalogue is asked for at its saved address, which means after the
+  // configuration was read.
+  assert.deepEqual(h.state.requests.filter((u) => /\/catalog\/fonts\.json$/.test(u)), [custom]);
+  assert.ok(h.state.requests.indexOf('/download?path=%2F.crosspoint%2Ffonts.json') < h.state.requests.indexOf(custom));
+});
 
-  // Saving a new URL persists it and reloads the catalog.
-  h.document.elements['fx-catalog-url'].value = custom;
-  await h.document.elements['fx-catalog-save'].onclick();
-  const cfgWrite = h.state.writes.find((w) => w.path === '/.crosspoint/fonts.json');
-  assert.equal(JSON.parse(cfgWrite.data).catalogUrl, custom);
-  assert.match(h.document.elements['fx-status'].textContent, /2 families available from the saved catalog/);
+test('keeps every rule inside the card and off inline styles', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const css = /<style>([\s\S]*?)<\/style>/.exec(page.container.innerHTML)[1];
+  assert.ok(css.trim().length > 0);
+  const selectors = selectorsOf(css);
+  assert.ok(selectors.length > 20);
+  for (const selector of selectors) {
+    assert.ok(selector.startsWith('#plugin-fonts'), 'a rule that reaches outside the card: ' + selector);
+  }
+  for (const part of [page.container, ...['fx-list', 'fx-reader', 'fx-chips', 'fx-catalog'].map((id) => page.getElementById(id))]) {
+    assert.doesNotMatch(part.innerHTML, / style="/i);
+  }
+  for (const id of page.elements.keys()) assert.match(id, /^fx-/);
+  assert.match(page.container.innerHTML, /<div class="fx-root">/);
+});
 
-  // Invalid URL is rejected without writing.
-  h.document.elements['fx-catalog-url'].value = 'not-a-url';
-  const writesBefore = h.state.writes.length;
-  await h.document.elements['fx-catalog-save'].onclick();
-  assert.equal(h.state.writes.length, writesBefore);
-  assert.match(h.document.elements['fx-status'].textContent, /must start with http/);
+test('picks the label colour from the host\'s accent', async () => {
+  const className = async (accent) => {
+    const h = makeHarness();
+    await open(h, { getComputedStyle: () => ({ getPropertyValue: (name) => (name === '--accent-color' ? accent : '') }) });
+    return h.page.container.firstElementChild.className;
+  };
+  // A light accent takes a near-black label; a dark one keeps white.
+  assert.equal(await className('rgb(110, 154, 130)'), 'fx-root fx-light-accent');
+  assert.equal(await className('#6E9A82'), 'fx-root fx-light-accent');
+  assert.equal(await className('rgba(120, 183, 255, 1)'), 'fx-root fx-light-accent');
+  assert.equal(await className('#3d6652'), 'fx-root');
+  assert.equal(await className('#0866d9'), 'fx-root');
+  // Not a colour, or nothing to ask: the white label.
+  assert.equal(await className('var(--accent-color)'), 'fx-root');
+  assert.equal(await className(''), 'fx-root');
+  const bare = makeHarness();
+  await open(bare);
+  assert.equal(bare.page.container.firstElementChild.className, 'fx-root');
+});
+
+test('stays within ES2017', async () => {
+  const source = await readFile(new URL('plugin.js', PAYLOAD), 'utf8');
+  assert.doesNotMatch(source, /\?\.[a-zA-Z_$[\(]/, 'optional chaining');
+  assert.doesNotMatch(source, /\?\?/, 'nullish coalescing');
+  assert.doesNotMatch(source, /\{\s*\.\.\./, 'object spread');
+  assert.doesNotMatch(source,/,\s*\.\.\.[a-zA-Z_$][\w$]*\s*\}/, 'object spread or rest');
+  assert.doesNotMatch(source, /\.(flat|flatMap|replaceAll|trimEnd|trimStart|allSettled|at)\(/, 'a method newer than ES2017');
+  assert.doesNotMatch(source, /catch\s*\{/, 'optional catch binding');
 });
