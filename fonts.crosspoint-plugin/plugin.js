@@ -50,10 +50,13 @@ CrossPoint.registerPlugin(async (container, api) => {
   // in "On your reader".
   const notes = new Map();     // key -> { text, ops: [op], redo }
   const busy = new Set();      // families with a request in flight
+  const gone = new Set();      // families taken off the reader, their line still above
   const crops = new Map();     // catalogue name -> the crop read from its page
   let rowsPainted = [];        // the catalogue rows on the page
   let readerPainted = [];      // the rows of "On your reader" on the page
+  let linesPainted = new Set(); // those that are the line of a family taken off
   let readerSignature = '';    // what those rows were painted from
+  let order = [];              // every family the reader listed, in its order, taken-off ones included
   // The buttons a message line can offer.
   const OPS = { use: 'Use this font', retry: 'Retry', reinstall: 'Reinstall', confirm: 'Remove anyway', keep: 'Keep' };
 
@@ -138,6 +141,11 @@ CrossPoint.registerPlugin(async (container, api) => {
    not list. */
 #plugin-fonts .fx-row-plain {
   grid-template-columns: minmax(0, 1fr);
+}
+/* A row that is only its line: a family taken off the reader. */
+#plugin-fonts .fx-gone {
+  padding-top: var(--fx-s3);
+  padding-bottom: var(--fx-s3);
 }
 #plugin-fonts .fx-specimen {
   position: relative;
@@ -644,6 +652,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     const data = await r.json();
     maxFamilies = data.maxFamilies || 0;
     installed = new Map((data.families || []).map((f) => [f.name, new Set(f.sizes || [])]));
+    order = Array.from(installed.keys());
   }
 
   async function readSettings() {
@@ -772,7 +781,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   function bindMsg(key, name, prefix) {
     const note = notes.get(key);
     for (const op of note ? note.ops : []) {
-      el(prefix + 'do-' + name + '-' + op).onclick = () => runOp(op, key);
+      el(prefix + 'do-' + name + '-' + op).onclick = () => runOp(op, key, focusFromKeyboard());
     }
   }
 
@@ -800,11 +809,21 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (isPainted(key)) el(prefixOf(key) + 'msg-' + escapeHtml(key.slice(2))).textContent = text;
   }
 
-  // A button of a message line. Retry runs again what failed.
-  function runOp(op, key) {
+  // A button of a message line. Retry runs again what failed; the others are
+  // the way back from a removal and the two answers to its question.
+  function runOp(op, key, keyboard) {
     const note = notes.get(key);
-    if (!note || busy.has(key.slice(2))) return;
+    const name = key.slice(2);
+    if (!note || busy.has(name)) return;
     if (op === 'retry' && note.redo) return note.redo();
+    const fam = byName(name);
+    if (op === 'reinstall' && fam) return installFamily(fam, key, keyboard);
+    if (op === 'confirm') return removeInstalled(name, key, true, keyboard);
+    if (op === 'keep') {
+      setNote(key, '', []);
+      // The focus that was on Keep goes back to where it came from.
+      if (keyboard) el(prefixOf(key) + 'remove-' + escapeHtml(name)).focus();
+    }
   }
 
   // Whether the focus is on a control because the keyboard put it there: a
@@ -891,17 +910,33 @@ CrossPoint.registerPlugin(async (container, api) => {
       '</div>';
   }
 
-  // Which rows "On your reader" has, and in what order: what the catalogue
-  // knows first, each group in the reader's own order. The signature says
-  // whether the rows on the page are still these.
+  // The buttons of a reader row are painted again with every change of state,
+  // and bound again with them. Use and Replace are bound by later steps.
+  function bindReaderActions(name) {
+    if (name === 'builtin') return;
+    el('fx-r-remove-' + escapeHtml(name)).onclick = function () {
+      return removeInstalled(name, 'r:' + name, false, focusFromKeyboard());
+    };
+  }
+
+  // Which rows "On your reader" has, and in what order: `order` — the reader's
+  // own order, kept as families come and go — with what the catalogue knows
+  // first. A family taken off the reader keeps its place as a line. The
+  // signature says whether the rows on the page are still these.
   function readerShape() {
-    const names = Array.from(installed.keys());
-    const known = names.filter((name) => byName(name) || replacementFor(name));
-    const unknown = names.filter((name) => !(byName(name) || replacementFor(name)));
+    const shownAs = (name) => byName(name) || replacementFor(name);
+    const seq = order.filter((name) => installed.has(name) || gone.has(name));
+    for (const name of installed.keys()) if (seq.indexOf(name) < 0) seq.push(name);
+    const names = seq.filter((name) => installed.has(name));
+    const known = names.filter(shownAs);
     const toReplace = known.filter((name) => !byName(name));
+    // What the catalogue knows first, each group in the reader's order.
+    const side = (name) => (shownAs(name) ? 0 : 1);
+    const rows = seq.filter((name) => side(name) === 0).concat(seq.filter((name) => side(name) === 1));
     return {
-      known, unknown, toReplace,
-      signature: JSON.stringify([readerState, names, toReplace.length >= 2]),
+      names, known, toReplace, rows,
+      // A row and the line left in its place are not the same page.
+      signature: JSON.stringify([readerState, rows.map((name) => (gone.has(name) ? '-' : '') + name), toReplace.length >= 2]),
     };
   }
 
@@ -911,25 +946,37 @@ CrossPoint.registerPlugin(async (container, api) => {
     const shape = readerShape();
     readerSignature = shape.signature;
     readerPainted = [];
+    linesPainted = new Set();
     if (readerState === 'error') {
       box.innerHTML = '<div class="fx-msgrow"><p class="fx-text">Couldn\'t read the reader\'s fonts.</p>' +
         '<button type="button" class="fx-btn" id="fx-retry-reader">Retry</button></div>';
       el('fx-retry-reader').onclick = bootReader;
       return;
     }
-    const names = shape.known.concat(shape.unknown);
-    if (!names.length) {
+    const names = shape.names;
+    if (!names.length && !gone.size) {
       box.innerHTML = '<p class="fx-text">Nothing installed yet. Add a font below.</p>';
       return;
     }
+    // A family taken off the reader leaves a line where its row was: what
+    // happened, and the way back.
+    const id = (name) => escapeHtml(name);
+    const line = (name) => '<div class="fx-row fx-row-plain fx-gone" id="fx-r-row-' + id(name) +
+      '" tabindex="-1"><div class="fx-body">' + msgRowHtml('fx-r-', id(name)) + '</div></div>';
+    const row = (name) => '<div class="fx-row' + (byName(name) || replacementFor(name) ? '' : ' fx-row-plain') +
+      '" id="fx-r-row-' + id(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>';
+    // A line where a row of its group was.
+    const rows = shape.rows;
     box.innerHTML =
+      (!names.length ? '<p class="fx-text">Nothing installed yet. Add a font below.</p>' : '') +
       (shape.toReplace.length >= 2
         ? '<p class="fx-msgrow"><button type="button" class="fx-btn" id="fx-replace-all">Replace all</button></p>'
         : '') +
-      '<div class="fx-row fx-row-plain" id="fx-r-row-builtin" tabindex="-1">' + readerRowInner('builtin') + '</div>' +
-      shape.known.map((name) => '<div class="fx-row" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('') +
-      shape.unknown.map((name) => '<div class="fx-row fx-row-plain" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('');
-    readerPainted = ['builtin'].concat(names);
+      (names.length ? '<div class="fx-row fx-row-plain" id="fx-r-row-builtin" tabindex="-1">' + readerRowInner('builtin') + '</div>' : '') +
+      rows.map((name) => (gone.has(name) ? line(name) : row(name))).join('');
+    readerPainted = (names.length ? ['builtin'] : []).concat(rows);
+    linesPainted = new Set(rows.filter((name) => gone.has(name)));
+    for (const name of names) bindReaderActions(name);
     for (const name of readerPainted) paintNote('r:' + name, escapeHtml(name), 'fx-r-');
     for (const name of shape.known) loadRowSpecimen(byName(name) || replacementFor(name), 'fx-r-img-' + escapeHtml(name));
   }
@@ -938,8 +985,12 @@ CrossPoint.registerPlugin(async (container, api) => {
   function refreshReaderRow(name) {
     if (readerPainted.indexOf(name) < 0) return;
     const id = escapeHtml(name);
-    if (name !== 'builtin') el('fx-r-sizes-' + id).textContent = sizesText(installed.get(name) || new Set());
-    el('fx-r-actions-' + id).innerHTML = readerActionsInner(name, !byName(name) && !!replacementFor(name));
+    // The line of a family taken off has its note only.
+    if (!linesPainted.has(name)) {
+      if (name !== 'builtin') el('fx-r-sizes-' + id).textContent = sizesText(installed.get(name) || new Set());
+      el('fx-r-actions-' + id).innerHTML = readerActionsInner(name, !byName(name) && !!replacementFor(name));
+      bindReaderActions(name);
+    }
     paintNote('r:' + name, id, 'fx-r-');
   }
 
@@ -1200,9 +1251,15 @@ CrossPoint.registerPlugin(async (container, api) => {
   // The buttons are painted again with every change of state, and bound again
   // with them.
   function bindCatalogActions(fam) {
-    el('fx-c-install-' + escapeHtml(fam.name)).onclick = function () {
+    const name = escapeHtml(fam.name);
+    el('fx-c-install-' + name).onclick = function () {
       return installFamily(fam, 'c:' + fam.name, focusFromKeyboard());
     };
+    if (isInstalled(fam.name)) {
+      el('fx-c-remove-' + name).onclick = function () {
+        return removeInstalled(fam.name, 'c:' + fam.name, false, focusFromKeyboard());
+      };
+    }
   }
 
   // What depends on the state in a row that is on the page.
@@ -1261,6 +1318,8 @@ CrossPoint.registerPlugin(async (container, api) => {
       for (const f of list) sizes.add(f.pt);
       // On the card from here on, whatever the reader makes of them.
       installed.set(name, sizes);
+      gone.delete(name);
+      if (order.indexOf(name) < 0) order.push(name);
       const refreshed = await refreshRegistry(fam, list);
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       text = 'Installed in ' + seconds + ' s.' + (refreshed ? '' : ' Restart the reader to see it.');
@@ -1283,6 +1342,52 @@ CrossPoint.registerPlugin(async (container, api) => {
     setBusy(name, false);
     renderSummary();
     if (chipKeys().join() !== chips.join()) renderChips();
+    syncReader([name]);
+    if (keyboard) focusNote(key, id);
+  }
+
+  // Takes a family off the reader, after asking when it is the reading font
+  // (`force` is the answer), and says what happened in the line that asked.
+  // From the reader's own row that line stays, as the way back.
+  async function removeInstalled(name, key, force, keyboard) {
+    if (busy.has(name) || !installed.has(name)) return;
+    const id = escapeHtml(name);
+    const prefix = prefixOf(key);
+    if (!force && readingFont === name) {
+      setNote(key, name + ' is your reading font. Remove it anyway?', ['confirm', 'keep']);
+      // Under the Enter key again, the safe answer.
+      if (keyboard) el(prefix + 'do-' + id + '-keep').focus();
+      return;
+    }
+    const wasFull = atLimit();
+    setNote(key, '', []);
+    setBusy(name, true);
+    if (keyboard) focusRow(key, id);
+    let failed = '';
+    try {
+      await removeFamily(name);
+    } catch (e) {
+      failed = 'Couldn\'t remove ' + name + ' (' + e.message + ').';
+    }
+    if (failed) {
+      setNote(key, failed, []);
+    } else {
+      installed.delete(name);
+      if (readingFont === name) readingFont = '';
+      // A catalogue row is a way back of its own.
+      if (prefix === 'fx-r-') gone.add(name);
+      setNote(key, 'Removed ' + name + '.', byName(name) ? ['reinstall'] : []);
+    }
+    setBusy(name, false);
+    renderSummary();
+    const keys = chipKeys();
+    if (keys.join() !== chips.join()) {
+      renderChips();
+      renderList();
+    } else if (chip === 'installed' || wasFull !== atLimit()) {
+      // The row leaves the Installed list; or a place has opened for the others.
+      renderList();
+    }
     syncReader([name]);
     if (keyboard) focusNote(key, id);
   }
