@@ -809,14 +809,16 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (isPainted(key)) el(prefixOf(key) + 'msg-' + escapeHtml(key.slice(2))).textContent = text;
   }
 
-  // A button of a message line. Retry runs again what failed; the others are
-  // the way back from a removal and the two answers to its question.
+  // A button of a message line. Retry runs again what failed; Use this font
+  // makes a freshly installed family the reading font; the others are the way
+  // back from a removal and the two answers to its question.
   function runOp(op, key, keyboard) {
     const note = notes.get(key);
     const name = key.slice(2);
     if (!note || busy.has(name)) return;
     if (op === 'retry' && note.redo) return note.redo();
     const fam = byName(name);
+    if (op === 'use' && fam) return useFont(name, key, keyboard);
     if (op === 'reinstall' && fam) return installFamily(fam, key, keyboard);
     if (op === 'confirm') return removeInstalled(name, key, true, keyboard);
     if (op === 'keep') {
@@ -911,10 +913,18 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   // The buttons of a reader row are painted again with every change of state,
-  // and bound again with them. Use and Replace are bound by later steps.
+  // and bound again with them. Replace is bound by a later step.
   function bindReaderActions(name) {
+    const id = escapeHtml(name);
+    // The reading font has the words where its Use button would be.
+    const isReading = name === 'builtin' ? readingFont === '' : readingFont === name;
+    if (!isReading) {
+      el('fx-r-use-' + id).onclick = function () {
+        return useFont(name, 'r:' + name, focusFromKeyboard());
+      };
+    }
     if (name === 'builtin') return;
-    el('fx-r-remove-' + escapeHtml(name)).onclick = function () {
+    el('fx-r-remove-' + id).onclick = function () {
       return removeInstalled(name, 'r:' + name, false, focusFromKeyboard());
     };
   }
@@ -976,7 +986,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       rows.map((name) => (gone.has(name) ? line(name) : row(name))).join('');
     readerPainted = (names.length ? ['builtin'] : []).concat(rows);
     linesPainted = new Set(rows.filter((name) => gone.has(name)));
-    for (const name of names) bindReaderActions(name);
+    for (const name of readerPainted) {
+      if (!linesPainted.has(name)) bindReaderActions(name);
+    }
     for (const name of readerPainted) paintNote('r:' + name, escapeHtml(name), 'fx-r-');
     for (const name of shape.known) loadRowSpecimen(byName(name) || replacementFor(name), 'fx-r-img-' + escapeHtml(name));
   }
@@ -1390,6 +1402,112 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
     syncReader([name]);
     if (keyboard) focusNote(key, id);
+  }
+
+  // --- use -----------------------------------------------------------------
+  // The reader's settings as its own page lists them; null when they cannot
+  // be read. Asked for when a switch is, never before.
+  async function fetchSettingsList() {
+    try {
+      const r = await fetch('/api/settings');
+      if (!r.ok) return null;
+      const list = await r.json();
+      return Array.isArray(list) ? list : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // The path that applies at once: the font menu is an enum in that list, the
+  // reading font an index into it. 0 is the built-in font's slot, which is
+  // never posted: that row goes through the file. The reader takes a JSON body
+  // only (a form-encoded one is refused before it is read). Returns whether
+  // the reader took the setting, by its own record of it.
+  async function applyLive(family) {
+    const list = await fetchSettingsList();
+    if (!list) return false;
+    const entry = list.find((s) => s && s.key === 'fontFamily');
+    const i = entry && Array.isArray(entry.options) ? entry.options.indexOf(family) : -1;
+    if (!(i > 0)) return false;
+    try {
+      const r = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fontFamily: i }),
+      });
+      if (!r.ok || !/^Applied 1\b/.test(await r.text())) return false;
+      return ((await readSettings()).sdFontFamilyName || '') === family;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // The path for the next start: the setting written into settings.json, the
+  // file's other keys as they were. Throws when it could not be.
+  async function writeReadingFont(family) {
+    const settings = await readSettings();
+    if (family) settings.sdFontFamilyName = family;
+    else delete settings.sdFontFamilyName;
+    const res = await api.writeFile(SETTINGS_PATH, b64(JSON.stringify(settings)));
+    if (res && res.ok === false) throw new Error('write failed');
+  }
+
+  // After a switch the Use button that was pressed is gone, the words standing
+  // where it was: the focus stays in the row, on its Remove.
+  function focusAfterUse(key, name) {
+    if (!isPainted(key)) return;
+    const prefix = prefixOf(key);
+    const id = escapeHtml(name);
+    const hasRemove = prefix === 'fx-r-' ? name !== 'builtin' : isInstalled(name);
+    el((hasRemove ? prefix + 'remove-' : prefix + 'row-') + id).focus();
+  }
+
+  // After a switch: the rows of the family that read before no longer say it
+  // did, and the other row of the new reading font offers no second Use.
+  function retireNotes(before, family, asked) {
+    const rowsOf = (name) => (name ? ['r:' + name, 'c:' + name] : ['r:builtin']);
+    for (const key of rowsOf(before)) {
+      const note = notes.get(key);
+      if (note && note.text.indexOf('Reading font: ' + before) === 0) setNote(key, '', []);
+    }
+    for (const key of rowsOf(family)) {
+      if (key === asked) continue;
+      const note = notes.get(key);
+      if (note && note.ops.indexOf('use') >= 0) setNote(key, note.text, note.ops.filter((op) => op !== 'use'), null);
+    }
+  }
+
+  // Makes a family the reading font (`name` is a family's, or `builtin`), at
+  // once when the reader takes the setting and else for the next start, and
+  // says which in the line that asked.
+  async function useFont(name, key, keyboard) {
+    const family = name === 'builtin' ? '' : name;
+    if (busy.has(name)) return;
+    const id = escapeHtml(name);
+    const before = readingFont;
+    setNote(key, '', []);
+    setBusy(name, true);
+    if (keyboard) focusRow(key, id);
+    // The reader takes a moment to answer; the line says it is being asked.
+    setNoteText(key, 'Switching…');
+    let text = '';
+    let ops = [];
+    try {
+      const live = family !== '' && await applyLive(family);
+      if (!live) await writeReadingFont(family);
+      readingFont = family;
+      text = (family ? 'Reading font: ' + family : 'Built-in font') + '.' +
+        (live ? '' : ' Restart the reader to apply.');
+    } catch (e) {
+      text = 'Couldn\'t set the reading font (' + e.message + ').';
+      ops = ['retry'];
+    }
+    if (!ops.length) retireNotes(before, family, key);
+    setNote(key, text, ops, ops.length ? () => useFont(name, key, focusFromKeyboard()) : null);
+    setBusy(name, false);
+    // The family that read before offers Use again.
+    refreshCatalogRow(before);
+    syncReader([name, before || 'builtin']);
+    if (keyboard) focusAfterUse(key, name);
   }
 
   function bindCatalogRow(fam) {
