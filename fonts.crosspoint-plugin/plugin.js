@@ -230,8 +230,16 @@ CrossPoint.registerPlugin(async (container, api) => {
   color: var(--fx-muted);
   font-size: 0.93em;
 }
-#plugin-fonts .fx-facts a {
+/* A licence link is as tall as its text: its padding, taken back with the
+   margin, is what a finger hits; as a block of its own it keeps a width. */
+#plugin-fonts .fx-facts a,
+#plugin-fonts .fx-hint a {
+  display: inline-block;
+  min-width: 24px;
+  padding: 4px 0;
+  margin: -4px 0;
   color: inherit;
+  text-align: center;
   text-decoration: underline;
   text-underline-offset: 0.15em;
 }
@@ -314,6 +322,11 @@ CrossPoint.registerPlugin(async (container, api) => {
   outline: 2px solid currentColor;
   outline-offset: 2px;
 }
+/* A filled button's label is the card's colour in one scheme or the other;
+   its ring is the text's. */
+#plugin-fonts .fx-btn-primary:focus-visible {
+  outline-color: var(--fx-text);
+}
 #plugin-fonts input:focus-visible,
 #plugin-fonts summary:focus-visible,
 #plugin-fonts a:focus-visible {
@@ -380,6 +393,17 @@ CrossPoint.registerPlugin(async (container, api) => {
 #plugin-fonts .fx-chip:has(input:checked) {
   border-color: var(--fx-accent);
   box-shadow: inset 0 0 0 1px var(--fx-accent);
+}
+/* The keyboard's ring goes around the chip, not around its radio alone: 18 px,
+   in the colour of the selected chip's own edge. */
+@supports selector(:has(*)) {
+  #plugin-fonts .fx-chip:has(input:focus-visible) {
+    outline: 2px solid var(--fx-accent);
+    outline-offset: 2px;
+  }
+  #plugin-fonts .fx-chip input:focus-visible {
+    outline: none;
+  }
 }
 #plugin-fonts input[type="checkbox"],
 #plugin-fonts input[type="radio"] {
@@ -480,12 +504,17 @@ CrossPoint.registerPlugin(async (container, api) => {
 #plugin-fonts .fx-catalog .fx-search {
   margin: var(--fx-s2) 0 var(--fx-s3);
 }
-@media (max-width: 640px) {
+/* A phone by its width, or any touch device: a tablet, a phone on its side. */
+@media (max-width: 640px), (pointer: coarse) {
   #plugin-fonts .fx-btn,
   #plugin-fonts .fx-chip,
   #plugin-fonts .fx-size,
   #plugin-fonts summary {
     min-height: 44px;
+  }
+  #plugin-fonts .fx-btn,
+  #plugin-fonts .fx-chip {
+    min-width: 44px;
   }
   #plugin-fonts .fx-search input {
     min-height: 44px;
@@ -630,22 +659,110 @@ CrossPoint.registerPlugin(async (container, api) => {
     } catch (e) { /* no config yet — defaults */ }
   }
 
+  // --- the catalogue as the panel will have it ------------------------------
+  // A catalogue is anyone's to serve: the box at the end takes the address of
+  // another one. So each family is taken as it can be used, and only that
+  // reaches the page and the reader. A name is what the reader holds
+  // (alphanumerics, hyphen and underscore), and never the built-in row's own;
+  // a size is a number; a file is named as a file and has one of the family's
+  // sizes; a link is http(s). What cannot be used is left out and counted,
+  // and the count is said with the list.
+  const FAMILY_NAME = /^[A-Za-z0-9_-]+$/;
+  const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+  const HTTP_URL = /^https?:\/\/\S+$/i;
+  const text = (value) => (typeof value === 'string' ? value : '');
+  const texts = (value) => (Array.isArray(value) ? value.filter((v) => typeof v === 'string') : []);
+  const objects = (value) => (Array.isArray(value) ? value.filter((v) => v && typeof v === 'object') : []);
+  // A point size: a number, or one written as a number.
+  function point(value) {
+    if (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim())) value = Number(value);
+    return typeof value === 'number' && isFinite(value) && value > 0 ? value : 0;
+  }
+  // A file's weight in bytes, 0 when the catalogue does not say.
+  const weight = (value) => (typeof value === 'number' && isFinite(value) && value >= 0 ? value : 0);
+  // "1 entry" or "2 entries": a count in words.
+  const countText = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+
+  function normaliseFamily(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    const name = text(entry.name);
+    if (!FAMILY_NAME.test(name) || name === 'builtin') return null;
+    const sizes = [];
+    for (const v of Array.isArray(entry.sizes) ? entry.sizes : []) {
+      const pt = point(v);
+      if (pt && sizes.indexOf(pt) < 0) sizes.push(pt);
+    }
+    if (!sizes.length) return null;
+    const files = objects(entry.files)
+      .filter((f) => FILE_NAME.test(text(f.name)) && sizes.indexOf(point(f.pt)) >= 0)
+      .map((f) => Object.assign({}, f, { pt: point(f.pt), size: weight(f.size) }));
+    // A size is a file to install: one without a file is no size here.
+    const had = sizes.filter((pt) => files.some((f) => f.pt === pt));
+    if (!had.length) return null;
+    const previews = objects(entry.previews)
+      .filter((p) => text(p.path) && point(p.pt))
+      .map((p) => Object.assign({}, p, { pt: point(p.pt) }));
+    return {
+      name,
+      title: text(entry.title) || name,
+      description: text(entry.description),
+      license: text(entry.license),
+      licenseUrl: HTTP_URL.test(text(entry.licenseUrl).trim()) ? entry.licenseUrl : '',
+      group: text(entry.group),
+      styles: texts(entry.styles),
+      tags: texts(entry.tags),
+      previousNames: texts(entry.previousNames),
+      sizes: had,
+      files,
+      previews,
+      source: text(entry.source),
+    };
+  }
+
+  // Throws for what is no catalogue to install from; leaves out what is no
+  // family to install (`skipped`: how many entries).
+  function normaliseCatalog(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.families)) {
+      throw new Error('its families are not a list');
+    }
+    const baseUrl = text(data.baseUrl).trim();
+    if (!HTTP_URL.test(baseUrl)) throw new Error('its file address is not http(s)');
+    const rawBase = text(data.rawBase).trim();
+    const families = [];
+    const names = new Set();
+    let skipped = 0;
+    for (const entry of data.families) {
+      const fam = normaliseFamily(entry);
+      // A second family of one name would paint the first one's ids again.
+      if (!fam || names.has(fam.name)) skipped++;
+      else {
+        names.add(fam.name);
+        families.push(fam);
+      }
+    }
+    return { baseUrl, rawBase: HTTP_URL.test(rawBase) ? rawBase : '', families, skipped };
+  }
+
   // --- catalog + installed state -------------------------------------------
+  // The catalogue as the panel will have it (see normaliseCatalog), whichever
+  // way it came.
   async function loadCatalog() {
     // The browser usually reaches GitHub directly (raw.githubusercontent.com
     // sends CORS headers). If it can't, let the device download the catalog to
     // SD and read it back through the same-origin /download endpoint.
+    let data;
     try {
       const r = await fetch(catalogUrl, { cache: 'no-store' });
-      if (r.ok) return await r.json();
+      if (r.ok) data = await r.json();
     } catch (e) {}
+    if (data !== undefined) return normaliseCatalog(data);
     const res = await api.fetchToSd(catalogUrl, CATALOG_CACHE, {});
     if (res.error || (res.status && (res.status < 200 || res.status >= 300))) {
       throw new Error('catalogue download failed (' + (res.status || res.error) + ')');
     }
     const r = await fetch('/download?path=' + encodeURIComponent(CATALOG_CACHE));
     if (!r.ok) throw new Error('catalogue readback failed');
-    return JSON.parse(await r.text());
+    return normaliseCatalog(JSON.parse(await r.text()));
   }
 
   // What the reader has; throws when it cannot be read.
@@ -694,8 +811,14 @@ CrossPoint.registerPlugin(async (container, api) => {
     // install rolls back with one delete, the folder it made included; a
     // failed top-up of an existing family leaves its new sizes in place (they
     // are additive — the reader lists whatever sizes it finds) rather than
-    // losing the old install.
-    const wasInstalled = installed.has(fam.name) && installed.get(fam.name).size > 0;
+    // losing the old install. "First install" is what the reader's list said
+    // when this began: the list paints with its Install buttons before that
+    // answer is in, and all the same when it failed, and without it a family
+    // on the card all along is not to be told from one just begun. So with
+    // the list not read nothing is taken off: what arrived stays, and the row
+    // says so (`e.unread`).
+    const known = readerState === 'ok';
+    const wasInstalled = !known || (installed.has(fam.name) && installed.get(fam.name).size > 0);
     await ensureFamilyDir(fam.name);
     let done = 0;
     try {
@@ -728,17 +851,31 @@ CrossPoint.registerPlugin(async (container, api) => {
         } catch (e2) { /* the files that arrived stay; the row says so */ }
       }
       e.kept = kept;
+      if (!known) e.unread = true;
       throw e;
     }
     if (onProgress) onProgress(done, files, fam);
     return files;
   }
 
-  // /api/fetch writes do not mark the font registry dirty on this firmware,
-  // so a family installed through it stays invisible to /api/fonts and to
+  // An upload or a removal through the web server only marks the reader's
+  // font registry (CrossNext 2.1.0), and the settings list, the font menu,
+  // is made from what the registry knew: a family just installed was not in
+  // it (seen in the emulator), and the switch fell to the file. Asked for its
+  // fonts, the reader reads the card again at once, menu and all. The fonts
+  // it has loaded are swapped later, by its next screen; no ask of this
+  // panel's changes that. So the fonts are asked for once after either. The
+  // answer is not read: what the panel knows of the card stays its own.
+  async function haveReaderLook() {
+    try { await (await fetch('/api/fonts')).json(); } catch (e) { /* asked, all the same */ }
+  }
+
+  // /api/fetch writes do not mark the font registry on this firmware, so a
+  // family installed through it stays invisible to /api/fonts and to
   // Settings > Font until a reboot. Re-uploading one already-installed file
-  // through /api/fonts/upload (the /fonts page path) marks the registry and
-  // triggers the rescan — the family shows up live, no reboot.
+  // through /api/fonts/upload (the /fonts page path) marks the registry; with
+  // the fonts asked for after it, the menu has the family, and the switch
+  // applies live, no reboot.
   async function refreshRegistry(fam, installedFiles) {
     const files = (installedFiles || []).slice().sort((a, b) => a.size - b.size);
     if (!files.length) return false;
@@ -750,6 +887,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       fd.append('file', new Blob([await r.arrayBuffer()]), files[0].name);
       const up = await fetch('/api/fonts/upload', { method: 'POST', body: fd });
       if (!up.ok) throw new Error('upload failed (' + up.status + ')');
+      await haveReaderLook();
       return true;
     } catch (e) {
       return false; // files are on the card; the reader just needs a restart
@@ -762,6 +900,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       body: JSON.stringify({ family: name }),
     });
     if (!r.ok) throw new Error('delete failed (' + r.status + ')');
+    await haveReaderLook();
   }
 
   // --- what a row says -----------------------------------------------------
@@ -810,6 +949,17 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (!note) return;
     note.text = text;
     if (isPainted(key)) el(prefixOf(key) + 'msg-' + escapeHtml(key.slice(2))).textContent = text;
+  }
+
+  // A family has a row in each section, and what is done in one the other
+  // says. The row in the other section:
+  const otherKey = (key) => (key.charAt(0) === 'c' ? 'r:' : 'c:') + key.slice(2);
+  // A note that tells of the family as installed, or as taken off.
+  const tellsOfIt = (note) => /^(Installed in |Couldn't (download|install) |Removed )/.test(note.text);
+  // ... is taken off the other row once the family is brought in from here.
+  function unsayBrought(key) {
+    const note = notes.get(key);
+    if (note && tellsOfIt(note)) setNote(key, '', []);
   }
 
   // A button of a message line. Retry runs again what failed; Use this font
@@ -935,7 +1085,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     const renamed = byName(name) ? null : replacementFor(name);
     if (renamed) {
       el('fx-r-replace-' + id).onclick = function () {
-        return replaceFamily(name, renamed, focusFromKeyboard());
+        // Asked for when pressed, not when painted: the catalogue may have
+        // changed since, and then there may be nothing to replace with.
+        const next = replacementFor(name);
+        if (next) return replaceFamily(name, next, focusFromKeyboard());
       };
     }
     el('fx-r-remove-' + id).onclick = function () {
@@ -1078,7 +1231,8 @@ CrossPoint.registerPlugin(async (container, api) => {
         (fam.group || '').toLowerCase() !== chip) return false;
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return true;
-    const hay = [fam.name, fam.title, fam.description, (fam.tags || []).join(' '),
+    // The group is searched too: "purpose" is its word, as the chips name them.
+    const hay = [fam.name, fam.title, fam.description, fam.group, (fam.tags || []).join(' '),
       (fam.previousNames || []).join(' '), fam.license].join(' ').toLowerCase();
     return words.every((w) => hay.indexOf(w) >= 0);
   }
@@ -1361,10 +1515,17 @@ CrossPoint.registerPlugin(async (container, api) => {
       (e.status ? 'HTTP ' + e.status : (e.error || e.message)) + ').';
   }
 
-  // ... and what the family has on the card.
+  // ... and what the family has on the card. When the reader was not read the
+  // family may have been there before: nothing was taken off, and only what
+  // arrived can be said.
   function installFailure(fam, e) {
+    const reason = installReason(fam, e);
+    if (e.unread) {
+      return reason + ' Nothing was taken off the card (the reader\'s fonts were not read).' +
+        (e.kept ? ' ' + e.kept + (e.kept === 1 ? ' size' : ' sizes') + ' arrived.' : '');
+    }
     const now = installed.get(fam.name);
-    return installReason(fam, e) +
+    return reason +
       (now && now.size ? ' ' + now.size + (now.size === 1 ? ' size is' : ' sizes are') + ' in place.' : ' Nothing was installed.');
   }
 
@@ -1392,6 +1553,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       text = 'Installed in ' + seconds + ' s.' + (refreshed ? '' : ' Restart the reader to see it.');
       ops = ['use'];
+      unsayBrought(otherKey(key));
     } catch (e) {
       keepArrived(fam, list, had, e.kept || 0);
       text = installFailure(fam, e);
@@ -1435,6 +1597,8 @@ CrossPoint.registerPlugin(async (container, api) => {
       if (readingFont === name) readingFont = '';
       // A catalogue row is a way back of its own.
       if (prefix === 'fx-r-') gone.add(name);
+      // What the other row said of the family is of a family that was.
+      if (notes.has(otherKey(key))) setNote(otherKey(key), '', []);
       setNote(key, 'Removed ' + name + '.', byName(name) ? ['reinstall'] : []);
     }
     setBusy(name, false);
@@ -1465,16 +1629,29 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
+  // Where a family's name sits in the font menu of the settings list: -1 when
+  // the menu has it not, null when there is no menu to look in.
+  function menuSlot(list, family) {
+    const entry = list && Array.isArray(list) ? list.find((s) => s && s.key === 'fontFamily') : null;
+    return entry && Array.isArray(entry.options) ? entry.options.indexOf(family) : null;
+  }
+
   // The path that applies at once: the font menu is an enum in that list, the
   // reading font an index into it. 0 is the built-in font's slot, which is
   // never posted: that row goes through the file. The reader takes a JSON body
   // only (a form-encoded one is refused before it is read). Returns whether
   // the reader took the setting, by its own record of it.
   async function applyLive(family) {
-    const list = await fetchSettingsList();
-    if (!list) return false;
-    const entry = list.find((s) => s && s.key === 'fontFamily');
-    const i = entry && Array.isArray(entry.options) ? entry.options.indexOf(family) : -1;
+    let list = await fetchSettingsList();
+    let i = menuSlot(list, family);
+    if (i === -1) {
+      // Not in the menu: a family put on the card since the reader last
+      // looked (another page may have), or a registry not marked. The list is
+      // asked for its sake alone, then the menu again.
+      await haveReaderLook();
+      list = await fetchSettingsList();
+      i = menuSlot(list, family);
+    }
     if (!(i > 0)) return false;
     try {
       const r = await fetch('/api/settings', {
@@ -1509,12 +1686,15 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   // After a switch: the rows of the family that read before no longer say it
-  // did, and the other row of the new reading font offers no second Use.
+  // did, nor ask whether to take it off; and the other row of the new reading
+  // font offers no second Use.
   function retireNotes(before, family, asked) {
     const rowsOf = (name) => (name ? ['r:' + name, 'c:' + name] : ['r:builtin']);
+    // The built-in row has its own words for reading.
+    const reads = before ? 'Reading font: ' + before : 'Built-in font';
     for (const key of rowsOf(before)) {
       const note = notes.get(key);
-      if (note && note.text.indexOf('Reading font: ' + before) === 0) setNote(key, '', []);
+      if (note && (note.text.indexOf(reads) === 0 || note.ops.indexOf('confirm') >= 0)) setNote(key, '', []);
     }
     for (const key of rowsOf(family)) {
       if (key === asked) continue;
@@ -1529,6 +1709,12 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function useFont(name, key, keyboard) {
     const family = name === 'builtin' ? '' : name;
     if (busy.has(name)) return;
+    // Offered from a line that outlived the family on the reader: the setting
+    // is never written for a family that is not there.
+    if (family && !installed.has(name)) {
+      setNote(key, '', []);
+      return;
+    }
     const id = escapeHtml(name);
     const before = readingFont;
     setNote(key, '', []);
@@ -1569,6 +1755,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     installed.delete(name);
     gone.add(name);
     if (readingFont === name) readingFont = '';
+    // What the catalogue's row of it said is of a family that was.
+    if (notes.has('c:' + name)) setNote('c:' + name, '', []);
     return '';
   }
 
@@ -1600,6 +1788,10 @@ CrossPoint.registerPlugin(async (container, api) => {
               sizeText(weight(done)) + ' of ' + sizeText(weight(files.length)));
           }
         });
+        // Asked from the old family's row: both of this family's own rows may
+        // still tell of it as it was.
+        unsayBrought('c:' + name);
+        unsayBrought('r:' + name);
       } catch (e) {
         keepArrived(fam, list, had, e.kept || 0);
         // With the old family gone the new one is the way forward: its files are
@@ -1715,9 +1907,16 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
     const all = families();
     const list = all.filter(matches);
-    count.textContent = list.length ? list.length + (list.length === 1 ? ' family' : ' families') : '';
+    // What the catalogue had that could not be used is said with the count.
+    const lost = catalog.skipped
+      ? countText(catalog.skipped, 'entry', 'entries') + ' of the catalogue could not be used.'
+      : '';
+    count.textContent = list.length
+      ? list.length + (list.length === 1 ? ' family' : ' families') + (lost ? ' · ' + lost : '')
+      : (all.length ? '' : lost);
     if (!all.length) {
-      listEl.innerHTML = '<p class="fx-text">This catalogue has no fonts.</p>';
+      listEl.innerHTML = '<p class="fx-text">' +
+        (catalog.skipped ? 'No family of this catalogue could be used.' : 'This catalogue has no fonts.') + '</p>';
       moreRow.innerHTML = '';
       return;
     }
@@ -1809,7 +2008,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       catalog = await loadCatalog();
       catalogState = 'ok';
       const n = families().length;
-      message = n + (n === 1 ? ' family' : ' families') + ' in this catalogue.';
+      // What the catalogue had that could not be used is said with the count.
+      message = n + (n === 1 ? ' family' : ' families') + ' in this catalogue.' +
+        (catalog.skipped ? ' ' + countText(catalog.skipped, 'entry', 'entries') + ' could not be used.' : '');
     } catch (e) {
       catalogState = 'error';
       catalogError = e.message;
@@ -1819,6 +2020,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     renderCatalogBox(catalogState === 'error');
     renderChips();
     renderSummary();
+    // The rows above are made from the catalogue as much as from the reader.
+    renderReader();
     renderList();
     say(message);
   }
