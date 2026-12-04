@@ -46,6 +46,16 @@ CrossPoint.registerPlugin(async (container, api) => {
   let picked = new Map();     // catalogue name -> Set of points chosen in its box
   const openSizes = new Set(); // catalogue names whose Sizes box is open
   const openMore = new Set();  // catalogue names whose More box is open
+  // What a row says under its actions, by row: 'c:<name>' in the list, 'r:<name>'
+  // in "On your reader".
+  const notes = new Map();     // key -> { text, ops: [op], redo }
+  const busy = new Set();      // families with a request in flight
+  const crops = new Map();     // catalogue name -> the crop read from its page
+  let rowsPainted = [];        // the catalogue rows on the page
+  let readerPainted = [];      // the rows of "On your reader" on the page
+  let readerSignature = '';    // what those rows were painted from
+  // The buttons a message line can offer.
+  const OPS = { use: 'Use this font', retry: 'Retry', reinstall: 'Reinstall', confirm: 'Remove anyway', keep: 'Keep' };
 
   const CSS = `
 #plugin-fonts {
@@ -220,6 +230,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 }
 #plugin-fonts .fx-state:empty,
 #plugin-fonts .fx-msg:empty,
+#plugin-fonts .fx-ops:empty,
 #plugin-fonts #fx-count:empty {
   display: none;
 }
@@ -402,15 +413,33 @@ CrossPoint.registerPlugin(async (container, api) => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--fx-s2);
-  margin: var(--fx-s2) 0 0;
+  margin: 0;
 }
+/* A message line takes room only once it has something to say. */
+#plugin-fonts .fx-msgrow > .fx-msg,
+#plugin-fonts .fx-msgrow > .fx-ops,
+#plugin-fonts .fx-msgrow > .fx-text,
+#plugin-fonts .fx-msgrow > .fx-btn {
+  margin-top: var(--fx-s2);
+}
+/* The text and its buttons read as one line: together at the left, the
+   buttons under the text when the width does not have both. */
 #plugin-fonts .fx-msg {
-  flex: 1 1 200px;
+  flex: 0 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
 }
+#plugin-fonts .fx-ops {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: var(--fx-s2);
+}
 #plugin-fonts #fx-list > .fx-msgrow {
   margin: var(--fx-s4) 0;
+}
+#plugin-fonts #fx-list > .fx-msgrow > * {
+  margin-top: 0;
 }
 #plugin-fonts .fx-more img {
   display: block;
@@ -548,7 +577,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   function sizesText(set) {
-    return Array.from(set).sort((a, b) => a - b).join(' · ') + ' pt';
+    const pts = Array.from(set).sort((a, b) => a - b);
+    return pts.length ? pts.join(' · ') + ' pt' : 'No size';
   }
 
   // A reason ends a sentence.
@@ -642,14 +672,17 @@ CrossPoint.registerPlugin(async (container, api) => {
     return url;
   }
 
+  // Throws for a file that would not come: the error says which (`file`), why
+  // (`status`, `error`), and how many files stayed on the card (`kept`).
   async function installSizes(fam, pts, onProgress) {
     const files = (fam.files || []).filter((f) => pts.includes(f.pt));
     if (!files.length) throw new Error('no sizes selected');
     const dir = FONTS_DIR + '/' + fam.name;
     // /api/fonts/delete only removes a whole family, so a failed first
-    // install rolls back with one delete; a failed top-up of an existing
-    // family leaves its new sizes in place (they are additive — the reader
-    // lists whatever sizes it finds) rather than losing the old install.
+    // install rolls back with one delete, the folder it made included; a
+    // failed top-up of an existing family leaves its new sizes in place (they
+    // are additive — the reader lists whatever sizes it finds) rather than
+    // losing the old install.
     const wasInstalled = installed.has(fam.name) && installed.get(fam.name).size > 0;
     await ensureFamilyDir(fam.name);
     let done = 0;
@@ -666,14 +699,23 @@ CrossPoint.registerPlugin(async (container, api) => {
           res = await api.fetchToSd(url, destFile, {});
         }
         if (res.error || (res.status && (res.status < 200 || res.status >= 300))) {
-          throw new Error('download failed for ' + f.name + ' (' + (res.status || res.error) + ')');
+          const err = new Error('download failed for ' + f.name + ' (' + (res.status || res.error) + ')');
+          err.file = f.name;
+          err.status = res.status | 0;
+          err.error = res.error || '';
+          throw err;
         }
         done++;
       }
     } catch (e) {
-      if (!wasInstalled && done > 0) {
-        try { await removeFamily(fam.name); } catch (e2) {}
+      let kept = done;
+      if (!wasInstalled) {
+        try {
+          await removeFamily(fam.name);
+          kept = 0;
+        } catch (e2) { /* the files that arrived stay; the row says so */ }
       }
+      e.kept = kept;
       throw e;
     }
     if (onProgress) onProgress(done, files, fam);
@@ -710,6 +752,80 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (!r.ok) throw new Error('delete failed (' + r.status + ')');
   }
 
+  // --- what a row says -----------------------------------------------------
+  // The message line under a row's actions, of either section: `prefix` is
+  // `fx-c-` or `fx-r-`. Its text is announced as it changes; its buttons are
+  // painted apart, so that changing them leaves the text's element alone.
+  function msgRowHtml(prefix, name) {
+    return '<p class="fx-msgrow" id="' + prefix + 'msgrow-' + name + '">' +
+      '<span class="fx-msg" id="' + prefix + 'msg-' + name + '" role="status"></span>' +
+      '<span class="fx-ops" id="' + prefix + 'ops-' + name + '"></span></p>';
+  }
+
+  // The buttons a row's note offers: `do-<name>-<op>`.
+  function msgHtml(key, name, prefix) {
+    const note = notes.get(key);
+    return (note ? note.ops : []).map((op) =>
+      '<button type="button" class="fx-btn" id="' + prefix + 'do-' + name + '-' + op + '">' + OPS[op] + '</button>').join('');
+  }
+
+  function bindMsg(key, name, prefix) {
+    const note = notes.get(key);
+    for (const op of note ? note.ops : []) {
+      el(prefix + 'do-' + name + '-' + op).onclick = () => runOp(op, key);
+    }
+  }
+
+  function paintNote(key, name, prefix) {
+    const note = notes.get(key);
+    el(prefix + 'ops-' + name).innerHTML = msgHtml(key, name, prefix);
+    el(prefix + 'msg-' + name).textContent = note ? note.text : '';
+    bindMsg(key, name, prefix);
+  }
+
+  const prefixOf = (key) => (key.charAt(0) === 'c' ? 'fx-c-' : 'fx-r-');
+  const isPainted = (key) => (key.charAt(0) === 'c' ? rowsPainted : readerPainted).indexOf(key.slice(2)) >= 0;
+
+  // A row's note, and its line with it when the row is on the page.
+  function setNote(key, text, ops, redo) {
+    notes.set(key, { text, ops: ops || [], redo: redo || null });
+    if (isPainted(key)) paintNote(key, escapeHtml(key.slice(2)), prefixOf(key));
+  }
+
+  // The text of a note that keeps its buttons (a download as it goes).
+  function setNoteText(key, text) {
+    const note = notes.get(key);
+    if (!note) return;
+    note.text = text;
+    if (isPainted(key)) el(prefixOf(key) + 'msg-' + escapeHtml(key.slice(2))).textContent = text;
+  }
+
+  // A button of a message line. Retry runs again what failed.
+  function runOp(op, key) {
+    const note = notes.get(key);
+    if (!note || busy.has(key.slice(2))) return;
+    if (op === 'retry' && note.redo) return note.redo();
+  }
+
+  // Whether the focus is on a control because the keyboard put it there: a
+  // mouse click focuses buttons too, and is not answered with a focus move.
+  function focusFromKeyboard() {
+    const active = document.activeElement;
+    if (!active || typeof active.matches !== 'function') return false;
+    try { return active.matches(':focus-visible'); } catch (e) { return false; }
+  }
+
+  // The focus that was on a row's button goes to the row while its buttons are
+  // disabled, and at the end to the first button of its message, else to the row.
+  function focusRow(key, name) {
+    el(prefixOf(key) + 'row-' + name).focus();
+  }
+
+  function focusNote(key, name) {
+    const note = notes.get(key);
+    el(note && note.ops.length ? prefixOf(key) + 'do-' + name + '-' + note.ops[0] : prefixOf(key) + 'row-' + name).focus();
+  }
+
   // --- the header ----------------------------------------------------------
   function renderSummary() {
     if (readerState === 'loading') return;
@@ -730,24 +846,20 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   // --- on your reader ------------------------------------------------------
-  // The message line under a row's actions, of either section: `prefix` is
-  // `fx-c-` or `fx-r-`.
-  function msgRowHtml(prefix, name) {
-    return '<p class="fx-msgrow" id="' + prefix + 'msgrow-' + name + '">' +
-      '<span class="fx-msg" id="' + prefix + 'msg-' + name + '" role="status"></span></p>';
-  }
-
   // What a row offers: the words when it is the reading font, Use otherwise;
   // Replace for a family the catalogue renamed; Remove for every family, never
-  // for the built-in font. The buttons are bound by later steps.
+  // for the built-in font. While the family has a request in flight nothing
+  // here can be pressed. The buttons are bound by later steps.
   function readerActionsInner(name, renamed) {
+    const id = escapeHtml(name);
+    const lock = busy.has(name) ? ' disabled' : '';
     const isReading = name === 'builtin' ? readingFont === '' : readingFont === name;
     let html = isReading
       ? '<span class="fx-reading">Reading font</span>'
-      : '<button type="button" class="fx-btn" id="fx-r-use-' + escapeHtml(name) + '">Use</button>';
-    if (renamed) html += '<button type="button" class="fx-btn" id="fx-r-replace-' + escapeHtml(name) + '">Replace</button>';
+      : '<button type="button" class="fx-btn" id="fx-r-use-' + id + '"' + lock + '>Use</button>';
+    if (renamed) html += '<button type="button" class="fx-btn" id="fx-r-replace-' + id + '"' + lock + '>Replace</button>';
     if (name !== 'builtin') {
-      html += '<button type="button" class="fx-btn fx-btn-danger" id="fx-r-remove-' + escapeHtml(name) + '">Remove</button>';
+      html += '<button type="button" class="fx-btn fx-btn-danger" id="fx-r-remove-' + id + '"' + lock + '>Remove</button>';
     }
     return html;
   }
@@ -773,42 +885,69 @@ CrossPoint.registerPlugin(async (container, api) => {
           escapeHtml(renamed.title || renamed.name) + '.</p>'
         : '') +
       (shown ? '' : '<p class="fx-text fx-hint">Not in this catalogue.</p>') +
-      '<p class="fx-text fx-hint">' + sizesText(installed.get(name) || new Set()) + '</p>' +
+      '<p class="fx-text fx-hint" id="fx-r-sizes-' + id + '">' + sizesText(installed.get(name) || new Set()) + '</p>' +
       '<div class="fx-actions" id="fx-r-actions-' + id + '">' + readerActionsInner(name, !!renamed) + '</div>' +
       msgRowHtml('fx-r-', id) +
       '</div>';
   }
 
+  // Which rows "On your reader" has, and in what order: what the catalogue
+  // knows first, each group in the reader's own order. The signature says
+  // whether the rows on the page are still these.
+  function readerShape() {
+    const names = Array.from(installed.keys());
+    const known = names.filter((name) => byName(name) || replacementFor(name));
+    const unknown = names.filter((name) => !(byName(name) || replacementFor(name)));
+    const toReplace = known.filter((name) => !byName(name));
+    return {
+      known, unknown, toReplace,
+      signature: JSON.stringify([readerState, names, toReplace.length >= 2]),
+    };
+  }
+
   function renderReader() {
     if (readerState === 'loading') return;
     const box = el('fx-reader');
+    const shape = readerShape();
+    readerSignature = shape.signature;
+    readerPainted = [];
     if (readerState === 'error') {
       box.innerHTML = '<div class="fx-msgrow"><p class="fx-text">Couldn\'t read the reader\'s fonts.</p>' +
         '<button type="button" class="fx-btn" id="fx-retry-reader">Retry</button></div>';
       el('fx-retry-reader').onclick = bootReader;
       return;
     }
-    const names = Array.from(installed.keys());
+    const names = shape.known.concat(shape.unknown);
     if (!names.length) {
       box.innerHTML = '<p class="fx-text">Nothing installed yet. Add a font below.</p>';
       return;
     }
-    // Catalogue families first, then the ones the catalogue does not list, each
-    // in the reader's own order.
-    const shownAs = (name) => byName(name) || replacementFor(name);
-    const known = names.filter((name) => shownAs(name));
-    const unknown = names.filter((name) => !shownAs(name));
-    const toReplace = known.filter((name) => !byName(name));
     box.innerHTML =
-      (toReplace.length >= 2
+      (shape.toReplace.length >= 2
         ? '<p class="fx-msgrow"><button type="button" class="fx-btn" id="fx-replace-all">Replace all</button></p>'
         : '') +
       '<div class="fx-row fx-row-plain" id="fx-r-row-builtin" tabindex="-1">' + readerRowInner('builtin') + '</div>' +
-      known.map((name) => '<div class="fx-row" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('') +
-      unknown.map((name) => '<div class="fx-row fx-row-plain" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('');
-    for (const name of known) {
-      if (specimenOf(shownAs(name))) loadSpecimen(el('fx-r-img-' + name));
-    }
+      shape.known.map((name) => '<div class="fx-row" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('') +
+      shape.unknown.map((name) => '<div class="fx-row fx-row-plain" id="fx-r-row-' + escapeHtml(name) + '" tabindex="-1">' + readerRowInner(name) + '</div>').join('');
+    readerPainted = ['builtin'].concat(names);
+    for (const name of readerPainted) paintNote('r:' + name, escapeHtml(name), 'fx-r-');
+    for (const name of shape.known) loadRowSpecimen(byName(name) || replacementFor(name), 'fx-r-img-' + escapeHtml(name));
+  }
+
+  // A row of the section that is on the page, brought up to date.
+  function refreshReaderRow(name) {
+    if (readerPainted.indexOf(name) < 0) return;
+    const id = escapeHtml(name);
+    if (name !== 'builtin') el('fx-r-sizes-' + id).textContent = sizesText(installed.get(name) || new Set());
+    el('fx-r-actions-' + id).innerHTML = readerActionsInner(name, !byName(name) && !!replacementFor(name));
+    paintNote('r:' + name, id, 'fx-r-');
+  }
+
+  // The section follows the state: painted again when its rows would be other
+  // rows, else only the rows named.
+  function syncReader(changed) {
+    if (readerShape().signature !== readerSignature) renderReader();
+    else for (const name of changed) refreshReaderRow(name);
   }
 
   // --- the chips -----------------------------------------------------------
@@ -881,7 +1020,9 @@ CrossPoint.registerPlugin(async (container, api) => {
   function specimenHtml(fam, id) {
     const page = fam ? specimenOf(fam) : null;
     if (!page) return '';
-    return '<div class="fx-specimen"><img id="' + id + '" alt="" crossorigin="anonymous" width="480" height="800" ' +
+    // A page measured before is shown at its crop from the start.
+    const box = crops.has(fam.name) ? 'fx-specimen fx-fitted' : 'fx-specimen';
+    return '<div class="' + box + '"><img id="' + id + '" alt="" crossorigin="anonymous" width="480" height="800" ' +
       'loading="lazy" decoding="async" src="' + escapeHtml(((catalog && catalog.rawBase) || '') + page.path) + '"></div>';
   }
 
@@ -923,7 +1064,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     return '';
   }
 
-  function fitSpecimen(img) {
+  // The crop read from a page is kept by its family, so that a row painted
+  // again starts at the height it ended.
+  function fitSpecimen(img, family) {
     let crop = '';
     try {
       const canvas = document.createElement('canvas');
@@ -934,13 +1077,14 @@ CrossPoint.registerPlugin(async (container, api) => {
       crop = specimenCut(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
     } catch (e) { /* pixels not to be read: the default crop stays */ }
     if (!crop) return;
+    crops.set(family, crop);
     const box = img.parentNode;
     box.style.setProperty('--fx-crop', crop);
     if (box.className.indexOf('fx-fitted') < 0) box.className += ' fx-fitted';
   }
 
-  function loadSpecimen(img) {
-    img.onload = function () { fitSpecimen(this); };
+  function loadSpecimen(img, family) {
+    img.onload = function () { fitSpecimen(this, family); };
     img.onerror = function () {
       // A host that sends no CORS headers refuses the first load: the image is
       // asked for again the plain way, once. Its crop stays the default.
@@ -949,6 +1093,14 @@ CrossPoint.registerPlugin(async (container, api) => {
       this.removeAttribute('crossorigin');
       this.src = src;
     };
+  }
+
+  // A row's specimen: at its crop if the page was measured before, and loaded.
+  function loadRowSpecimen(fam, id) {
+    if (!specimenOf(fam)) return;
+    const img = el(id);
+    if (crops.has(fam.name)) img.parentNode.style.setProperty('--fx-crop', crops.get(fam.name));
+    loadSpecimen(img, fam.name);
   }
 
   // One catalogue family: the specimen, what it is, and the boxes that hold
@@ -1032,16 +1184,25 @@ CrossPoint.registerPlugin(async (container, api) => {
     return { text: 'Add ' + adding + (adding === 1 ? ' size' : ' sizes'), disabled: false };
   }
 
-  // One primary button, and Remove once anything of the family is there. The
-  // buttons are bound by later steps.
+  // One primary button, and Remove once anything of the family is there;
+  // neither to be pressed while the family has a request in flight.
   function catalogActionsInner(fam) {
     const name = escapeHtml(fam.name);
     const label = primaryLabel(fam);
+    const lock = busy.has(fam.name) ? ' disabled' : '';
     return '<button type="button" class="fx-btn fx-btn-primary" id="fx-c-install-' + name + '"' +
-      (label.disabled ? ' disabled' : '') + '>' + label.text + '</button>' +
+      (label.disabled ? ' disabled' : lock) + '>' + label.text + '</button>' +
       (isInstalled(fam.name)
-        ? '<button type="button" class="fx-btn fx-btn-danger" id="fx-c-remove-' + name + '">Remove</button>'
+        ? '<button type="button" class="fx-btn fx-btn-danger" id="fx-c-remove-' + name + '"' + lock + '>Remove</button>'
         : '');
+  }
+
+  // The buttons are painted again with every change of state, and bound again
+  // with them.
+  function bindCatalogActions(fam) {
+    el('fx-c-install-' + escapeHtml(fam.name)).onclick = function () {
+      return installFamily(fam, 'c:' + fam.name, focusFromKeyboard());
+    };
   }
 
   // What depends on the state in a row that is on the page.
@@ -1054,6 +1215,76 @@ CrossPoint.registerPlugin(async (container, api) => {
     el('fx-c-state-' + name).textContent = !isInstalled(name) ? ''
       : readingFont === name ? 'Reading font' : 'Installed: ' + sizesText(have);
     el('fx-c-actions-' + name).innerHTML = catalogActionsInner(fam);
+    bindCatalogActions(fam);
+  }
+
+  // A catalogue row that is on the page, brought up to date with its note.
+  function refreshCatalogRow(name) {
+    const fam = byName(name);
+    if (fam && rowsPainted.indexOf(name) >= 0) {
+      syncCatalogRow(fam);
+      paintNote('c:' + name, escapeHtml(name), 'fx-c-');
+    }
+  }
+
+  // Both of a family's rows offer nothing while a request of its own is in flight.
+  function setBusy(name, on) {
+    if (on) busy.add(name); else busy.delete(name);
+    refreshCatalogRow(name);
+    refreshReaderRow(name);
+  }
+
+  // Installs the sizes the row's choice has and the reader lacks, and says how
+  // it goes in the row's message line: each file as it starts, then the result.
+  async function installFamily(fam, key, keyboard) {
+    const name = fam.name;
+    const id = escapeHtml(name);
+    const had = installed.get(name) || new Set();
+    const pts = Array.from(pickedFor(fam));
+    const list = (fam.files || []).filter((f) => pts.includes(f.pt) && !had.has(f.pt));
+    if (!list.length || busy.has(name)) return;
+    const weight = (n) => list.slice(0, n).reduce((sum, f) => sum + (f.size || 0), 0);
+    const started = Date.now();
+    setNote(key, '', []);
+    setBusy(name, true);
+    if (keyboard) focusRow(key, id);
+    let text = '';
+    let ops = [];
+    try {
+      await installSizes(fam, list.map((f) => f.pt), (done, files) => {
+        if (done < files.length) {
+          setNoteText(key, 'Downloading ' + (done + 1) + ' of ' + files.length + ' · ' +
+            sizeText(weight(done)) + ' of ' + sizeText(weight(files.length)));
+        }
+      });
+      const sizes = new Set(had);
+      for (const f of list) sizes.add(f.pt);
+      // On the card from here on, whatever the reader makes of them.
+      installed.set(name, sizes);
+      const refreshed = await refreshRegistry(fam, list);
+      const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+      text = 'Installed in ' + seconds + ' s.' + (refreshed ? '' : ' Restart the reader to see it.');
+      ops = ['use'];
+    } catch (e) {
+      // The files that stayed on the card are installed, as far as this page knows.
+      const kept = e.kept || 0;
+      if (kept) {
+        const sizes = new Set(had);
+        for (let i = 0; i < kept; i++) sizes.add(list[i].pt);
+        installed.set(name, sizes);
+      }
+      const now = installed.get(name);
+      text = (e.file ? 'Couldn\'t download ' + e.file : 'Couldn\'t install ' + name) + ' (' +
+        (e.status ? 'HTTP ' + e.status : (e.error || e.message)) + ').' +
+        (now && now.size ? ' ' + now.size + (now.size === 1 ? ' size is' : ' sizes are') + ' in place.' : ' Nothing was installed.');
+      ops = ['retry'];
+    }
+    setNote(key, text, ops, ops.indexOf('retry') >= 0 ? () => installFamily(fam, key, focusFromKeyboard()) : null);
+    setBusy(name, false);
+    renderSummary();
+    if (chipKeys().join() !== chips.join()) renderChips();
+    syncReader([name]);
+    if (keyboard) focusNote(key, id);
   }
 
   function bindCatalogRow(fam) {
@@ -1083,6 +1314,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     const listEl = el('fx-list');
     const count = el('fx-count');
     const moreRow = el('fx-more-row');
+    // Until rows are painted, there is none to update in place.
+    rowsPainted = [];
     if (catalogState === 'error') {
       listEl.innerHTML = '<div class="fx-msgrow"><p class="fx-text">Couldn\'t load the catalogue (' +
         escapeHtml(catalogError) + ').</p><button type="button" class="fx-btn" id="fx-retry-catalog">Retry</button></div>';
@@ -1108,12 +1341,14 @@ CrossPoint.registerPlugin(async (container, api) => {
       return;
     }
     const rows = list.slice(0, shown);
+    rowsPainted = rows.map((fam) => fam.name);
     listEl.innerHTML = rows.map((fam) =>
       '<div class="fx-row" id="fx-c-row-' + escapeHtml(fam.name) + '" tabindex="-1">' + catalogRowInner(fam) + '</div>').join('');
     for (const fam of rows) {
       bindCatalogRow(fam);
       syncCatalogRow(fam);
-      if (specimenOf(fam)) loadSpecimen(el('fx-c-img-' + fam.name));
+      paintNote('c:' + fam.name, escapeHtml(fam.name), 'fx-c-');
+      loadRowSpecimen(fam, 'fx-c-img-' + escapeHtml(fam.name));
     }
     // The button outside the list stays as it is while there is more to show,
     // so focus and scroll stay with it.

@@ -733,6 +733,23 @@ test('maps a family the catalogue renamed to its new name', async () => {
   assert.equal(page.getElementById('fx-summary').textContent, '5 of 128 families in use');
 });
 
+test('reports an unreachable reader and retries', async () => {
+  const h = makeHarness({ fail: { fontsReject: true } });
+  await open(h);
+  const page = h.page;
+  assert.match(page.getElementById('fx-reader').innerHTML, /Couldn't read the reader's fonts\./);
+  assert.equal(page.getElementById('fx-retry-reader').tag, 'button');
+  assert.deepEqual(readerRows(page), []);
+  // The catalogue is another matter: it lists as before.
+  assert.equal(page.getElementById('fx-count').textContent, '49 families');
+  assertRow(page, 'fx-c-', 'Lexend', PTS);
+  h.fail.fontsReject = false;
+  await page.getElementById('fx-retry-reader').onclick();
+  assert.deepEqual(readerRows(page), ['builtin', 'Lexend', 'WPCharter', 'Andika', 'MyFont']);
+  assert.equal(page.elements.has('fx-retry-reader'), false);
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+});
+
 // The setting names a family. One that is not on the reader (the firmware's
 // own default, "Noto Serif", after a family was removed by hand), an empty
 // value and no such setting all mean the built-in font.
@@ -901,6 +918,202 @@ async function step(h) {
   await settle(h);
 }
 
+test('installs in place: folder first, redirect fallback, registry refresh', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const row = page.getElementById('fx-c-row-WPMono');
+  const neighbour = page.getElementById('fx-c-row-Cartilla');
+  await page.getElementById('fx-c-install-WPMono').onclick();
+  // Both folders first, before any file.
+  assert.deepEqual(h.state.mkdirs.map((m) => [m.name, m.path, m.afterDownloads]),
+    [['.fonts', '/', 0], ['WPMono', '/.fonts', 0]]);
+  // The Reader set in the catalogue's order; each file asked for at the
+  // catalogue's address first, then at the one the relay resolved it to.
+  const files = ['WPMono_12.cpfont', 'WPMono_14.cpfont', 'WPMono_16.cpfont', 'WPMono_18.cpfont'];
+  assert.deepEqual(h.state.downloads.map((d) => [d.url, d.dest]), files.flatMap((file) => [
+    ['https://github.com/example/releases/download/fonts/' + file, '/.fonts/WPMono/' + file],
+    ['https://objects.example.com/releases/download/fonts/' + file, '/.fonts/WPMono/' + file],
+  ]));
+  // One file goes back up through the fonts page, the smallest of them.
+  assert.deepEqual(h.state.uploads, [{ family: 'WPMono', file: 'WPMono_12.cpfont' }]);
+  // In place: the rows that were on the page are the ones still there.
+  assert.equal(page.getElementById('fx-c-row-WPMono'), row);
+  assert.equal(page.getElementById('fx-c-row-Cartilla'), neighbour);
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, 'Installed: 12 · 14 · 16 · 18 pt');
+  assert.deepEqual(primaryOf(page, 'WPMono'), ['Installed', true]);
+  assert.equal(page.getElementById('fx-c-remove-WPMono').tag, 'button');
+  assert.match(msgOf(page, 'WPMono'), /^Installed in \d+ s\.$/);
+  // On the reader too, and counted.
+  assert.match(page.getElementById('fx-r-row-WPMono').innerHTML, /<strong>WP Mono<\/strong>/);
+  assert.equal(page.getElementById('fx-r-sizes-WPMono').textContent, '12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-summary').textContent, '5 of 128 families in use');
+  // The note outlives a repaint of the list.
+  const note = msgOf(page, 'WPMono');
+  await pickChip(page, 'reading');
+  await pickChip(page, 'all');
+  assert.equal(msgOf(page, 'WPMono'), note);
+  assert.equal(page.getElementById('fx-c-do-WPMono-use').textContent, 'Use this font');
+});
+
+test('offers the Installed chip with the first family it lists', async () => {
+  const h = makeHarness();
+  // Only a family the catalogue does not know: nothing to filter by yet.
+  h.state.installedFamilies = [{ name: 'MyFont', sizes: [14], files: [] }];
+  await open(h);
+  const page = h.page;
+  assert.equal(page.elements.has('fx-chip-installed'), false);
+  await page.getElementById('fx-c-install-WPMono').onclick();
+  assert.equal(page.getElementById('fx-chip-installed').tag, 'input');
+  assert.equal(page.getElementById('fx-summary').textContent, '2 of 128 families in use');
+});
+
+test('reports progress and the result in the row', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  h.blockSd = true;
+  const installing = page.getElementById('fx-c-install-WPMono').onclick();
+  await settle(h);
+  assert.equal(msgOf(page, 'WPMono'), 'Downloading 1 of 4 · 0 B of 560 KB');
+  // Nothing to press again while it runs.
+  assert.deepEqual(primaryOf(page, 'WPMono'), ['Install', true]);
+  await step(h);   // the catalogue's address: refused
+  await step(h);   // the relay's: the first file arrives
+  assert.equal(msgOf(page, 'WPMono'), 'Downloading 2 of 4 · 80 KB of 560 KB');
+  h.releaseSd();
+  await installing;
+  assert.match(msgOf(page, 'WPMono'), /^Installed in \d+ s\.$/);
+  assert.equal(page.getElementById('fx-c-do-WPMono-use').textContent, 'Use this font');
+  assert.deepEqual(primaryOf(page, 'WPMono'), ['Installed', true]);
+  assert.equal(page.getElementById('fx-c-remove-WPMono').disabled, false);
+
+  // A family already on the reader: its row there waits too, and does not
+  // move while the sizes arrive.
+  const wpRow = page.getElementById('fx-r-row-WPCharter');
+  h.blockSd = true;
+  const topping = page.getElementById('fx-c-install-WPCharter').onclick();
+  await settle(h);
+  assert.equal(page.getElementById('fx-c-remove-WPCharter').disabled, true);
+  assert.equal(page.getElementById('fx-r-remove-WPCharter').disabled, true);
+  assert.equal(page.getElementById('fx-r-use-WPCharter').disabled, true);
+  h.releaseSd();
+  await topping;
+  assert.equal(page.getElementById('fx-r-row-WPCharter'), wpRow, 'a top-up repaints no row');
+  assert.equal(page.getElementById('fx-r-sizes-WPCharter').textContent, '12 · 14 · 16 · 18 pt');
+  assert.equal(page.getElementById('fx-r-remove-WPCharter').disabled, false);
+
+  // The reader could not be told about the family: the files are there, and
+  // the row says what is left to do.
+  const g = makeHarness({ fail: { upload: true } });
+  await open(g);
+  await g.page.getElementById('fx-c-install-WPMono').onclick();
+  assert.match(msgOf(g.page, 'WPMono'), /^Installed in \d+ s\. Restart the reader to see it\.$/);
+});
+
+test('says what failed and offers Retry', async () => {
+  const h = makeHarness({ fail: { fetchToSd: true } });
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-c-install-WPMono').onclick();
+  assert.equal(msgOf(page, 'WPMono'), "Couldn't download WPMono_12.cpfont (HTTP 502). Nothing was installed.");
+  assert.equal(page.getElementById('fx-c-do-WPMono-retry').textContent, 'Retry');
+  // The folder the attempt made goes with it: one delete.
+  assert.deepEqual(h.state.deletes, ['WPMono']);
+  assert.equal(page.elements.has('fx-r-row-WPMono'), false);
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, '');
+  assert.deepEqual(primaryOf(page, 'WPMono'), ['Install', false]);
+  assert.equal(page.elements.has('fx-c-remove-WPMono'), false, 'and still nothing to remove');
+  assert.equal(page.getElementById('fx-summary').textContent, '4 of 128 families in use');
+  // The note outlives a repaint of the list.
+  const said = msgOf(page, 'WPMono');
+  await pickChip(page, 'reading');
+  await pickChip(page, 'all');
+  assert.equal(msgOf(page, 'WPMono'), said);
+  assert.equal(page.getElementById('fx-c-do-WPMono-retry').textContent, 'Retry');
+  // Retry goes again, with the sizes chosen by then, and offers nothing while
+  // it runs.
+  h.fail.fetchToSd = false;
+  await tick(page, 'WPMono', 18, false);
+  h.blockSd = true;
+  const retrying = page.getElementById('fx-c-do-WPMono-retry').onclick();
+  await settle(h);
+  assert.equal(page.elements.has('fx-c-do-WPMono-retry'), false);
+  assert.equal(msgOf(page, 'WPMono'), 'Downloading 1 of 3 · 0 B of 360 KB');
+  h.releaseSd();
+  await retrying;
+  assert.match(msgOf(page, 'WPMono'), /^Installed in \d+ s\.$/);
+  assert.deepEqual(h.state.downloads.map((d) => d.dest.split('/').pop()), [
+    'WPMono_12.cpfont', 'WPMono_12.cpfont',
+    'WPMono_12.cpfont', 'WPMono_12.cpfont', 'WPMono_14.cpfont', 'WPMono_14.cpfont', 'WPMono_16.cpfont', 'WPMono_16.cpfont',
+  ]);
+  assert.equal(page.elements.has('fx-c-do-WPMono-retry'), false);
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, 'Installed: 12 · 14 · 16 pt');
+
+  // A top-up that fails at its first file keeps what was there, and says how much.
+  const g = makeHarness({ fail: { downloadFile: /Lexend_16\.cpfont$/ } });
+  await open(g);
+  const p2 = g.page;
+  await p2.getElementById('fx-c-install-Lexend').onclick();
+  assert.equal(msgOf(p2, 'Lexend'), "Couldn't download Lexend_16.cpfont (HTTP 502). 2 sizes are in place.");
+  assert.equal(p2.getElementById('fx-c-do-Lexend-retry').textContent, 'Retry');
+  assert.deepEqual(g.state.deletes, [], 'an installed family is never deleted over a failed top-up');
+  assert.equal(p2.getElementById('fx-r-sizes-Lexend').textContent, '12 · 14 pt');
+  assert.deepEqual(primaryOf(p2, 'Lexend'), ['Add 2 sizes', false]);
+
+  // One that fails after a file arrived: that size stays, on the reader's row too.
+  const k = makeHarness({ fail: { downloadFile: /Lexend_18\.cpfont$/ } });
+  await open(k);
+  const p3 = k.page;
+  await p3.getElementById('fx-c-install-Lexend').onclick();
+  assert.equal(msgOf(p3, 'Lexend'), "Couldn't download Lexend_18.cpfont (HTTP 502). 3 sizes are in place.");
+  assert.equal(p3.getElementById('fx-r-sizes-Lexend').textContent, '12 · 14 · 16 pt');
+  assert.deepEqual(primaryOf(p3, 'Lexend'), ['Add 1 size', false]);
+});
+
+test('keeps the keyboard where it was working', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // Pressed from the keyboard: the row holds the focus while its buttons are
+  // disabled, and the next step has it at the end.
+  const install = page.getElementById('fx-c-install-WPMono');
+  page.activeElement = install;
+  install.matches = () => true;
+  h.blockSd = true;
+  const installing = install.onclick();
+  await settle(h);
+  assert.equal(page.focused[page.focused.length - 1], 'fx-c-row-WPMono');
+  h.releaseSd();
+  await installing;
+  assert.equal(page.focused[page.focused.length - 1], 'fx-c-do-WPMono-use');
+  // Clicked with a mouse: nothing moves.
+  const g = makeHarness();
+  await open(g);
+  const button = g.page.getElementById('fx-c-install-Cartilla');
+  g.page.activeElement = button;
+  button.matches = () => false;
+  await button.onclick();
+  assert.deepEqual(g.page.focused, []);
+});
+
+test('a specimen painted again keeps the crop read the first time', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  const img = page.getElementById('fx-c-img-Lexend');
+  Object.assign(img, { naturalWidth: 480, naturalHeight: 800 });
+  page.canvas = fakeCanvas([[17, 43], [49, 75], [97, 123]]);
+  img.onload.call(img);
+  assert.deepEqual(img.parentNode.style.set, [['--fx-crop', '17.9%']]);
+  // Painted again: fitted from the start, with the same crop.
+  await pickChip(page, 'reading');
+  await pickChip(page, 'all');
+  const again = page.getElementById('fx-c-img-Lexend');
+  assert.match(again.parentNode.className, /fx-fitted/);
+  assert.deepEqual(again.parentNode.style.set, [['--fx-crop', '17.9%']]);
+});
+
 // What a reader row says in its message line.
 const saidIn = (page, name) => page.getElementById('fx-r-msg-' + name).textContent;
 const buttonsIn = (page, prefix, name) => [...page.elements.keys()].filter((id) => id.startsWith(prefix + 'do-' + name + '-'));
@@ -939,6 +1152,26 @@ async function held(h) {
 }
 // The files asked for, once each.
 const filesAsked = (h) => h.state.downloads.map((d) => d.dest.split('/').pop()).filter((f, i, all) => all.indexOf(f) === i);
+
+test('keeps the Show 40 more button in place while there is more', async () => {
+  const extra = Array.from({ length: 36 }, (_, i) => fam('Extra' + (i + 1)));
+  const h = makeHarness({ catalog: { ...CATALOG, families: CATALOG.families.concat(extra) } });
+  await open(h);
+  const page = h.page;
+  assert.equal(page.getElementById('fx-count').textContent, '85 families');
+  const button = page.getElementById('fx-more');
+  button.focus();
+  await button.onclick();
+  assertRow(page, 'fx-c-', 'Extra31');
+  assert.equal(page.elements.has('fx-c-row-Extra32'), false);
+  // Not repainted: what was focused stays focused, where it was.
+  assert.equal(page.getElementById('fx-more'), button);
+  assert.equal(page.focused[page.focused.length - 1], 'fx-more');
+  await button.onclick();
+  assert.equal(page.elements.has('fx-more'), false);
+  assertRow(page, 'fx-c-', 'Extra36');
+  assert.equal(page.focused[page.focused.length - 1], 'fx-c-row-Extra36');
+});
 
 test('opens the catalogue box after a failure with a custom URL', async () => {
   const custom = RAW + 'catalog/fonts.json';
