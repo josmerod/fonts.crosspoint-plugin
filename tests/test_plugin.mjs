@@ -1258,6 +1258,120 @@ test('lets the other families in once one leaves the limit', async () => {
 // the reader's families in its order.
 const slotOf = (h, name) => 1 + h.state.installedFamilies.findIndex((f) => f.name === name);
 
+test('switches the reading font live through /api/settings', async () => {
+  const h = makeHarness();
+  await open(h);
+  const page = h.page;
+  // Nothing is asked of /api/settings before a switch is asked for.
+  assert.deepEqual(h.state.settingsCalls, []);
+  const use = page.getElementById('fx-r-use-WPCharter');
+  page.activeElement = use;
+  use.matches = () => true;
+  // The reader takes a moment to answer: the line says so, and nothing in
+  // the row can be pressed again meanwhile.
+  h.block = true;
+  const switching = use.onclick();
+  assert.equal(saidIn(page, 'WPCharter'), 'Switching…');
+  assert.equal(page.getElementById('fx-r-use-WPCharter').disabled, true);
+  assert.equal(page.getElementById('fx-r-remove-WPCharter').disabled, true);
+  h.release();
+  await switching;
+  assert.equal(saidIn(page, 'WPCharter'), 'Reading font: WPCharter.');
+  assert.equal(page.getElementById('fx-r-remove-WPCharter').disabled, false);
+  assert.deepEqual(h.state.settingsCalls, [
+    { method: 'GET' },
+    { method: 'POST', body: { fontFamily: slotOf(h, 'WPCharter') } },
+  ]);
+  assert.equal(h.state.writes.length, 0, 'the file is not written');
+  assert.equal(h.state.settings.sdFontFamilyName, 'WPCharter');
+  assert.equal(saidIn(page, 'WPCharter'), 'Reading font: WPCharter.');
+  assert.match(page.getElementById('fx-r-actions-WPCharter').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.elements.has('fx-r-use-WPCharter'), false);
+  // The one that read before offers Use again.
+  assert.equal(page.getElementById('fx-r-use-Lexend').tag, 'button');
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, 'Reading font');
+  assert.equal(page.getElementById('fx-c-state-Lexend').textContent, 'Installed: 12 · 14 pt');
+  // The Use button that was pressed is gone: the focus stays in the row.
+  assert.equal(page.focused[page.focused.length - 1], 'fx-r-remove-WPCharter');
+
+  // "Use this font" after an install: the same, from the catalogue row.
+  await page.getElementById('fx-c-install-WPMono').onclick();
+  const thisFont = page.getElementById('fx-c-do-WPMono-use');
+  page.activeElement = thisFont;
+  thisFont.matches = () => true;
+  await thisFont.onclick();
+  assert.deepEqual(h.state.settingsCalls.slice(2), [
+    { method: 'GET' },
+    { method: 'POST', body: { fontFamily: slotOf(h, 'WPMono') } },
+  ]);
+  assert.equal(h.state.settings.sdFontFamilyName, 'WPMono');
+  assert.equal(msgOf(page, 'WPMono'), 'Reading font: WPMono.');
+  assert.equal(page.elements.has('fx-c-do-WPMono-use'), false);
+  assert.equal(page.getElementById('fx-c-state-WPMono').textContent, 'Reading font');
+  assert.match(page.getElementById('fx-r-actions-WPMono').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.getElementById('fx-r-use-WPCharter').tag, 'button');
+  assert.equal(page.getElementById('fx-c-state-WPCharter').textContent, 'Installed: 12 · 14 pt');
+  assert.equal(page.focused[page.focused.length - 1], 'fx-c-remove-WPMono');
+
+  // The families that read before no longer do: their lines no longer say so.
+  assert.equal(saidIn(page, 'WPCharter'), '');
+  // Use from the reader's row: the "Use this font" the install left on the
+  // catalogue row goes with it, the rest of that line stays.
+  await page.getElementById('fx-c-install-WPSuperlegible').onclick();
+  assert.equal(page.getElementById('fx-c-do-WPSuperlegible-use').tag, 'button');
+  await page.getElementById('fx-r-use-WPSuperlegible').onclick();
+  assert.equal(saidIn(page, 'WPSuperlegible'), 'Reading font: WPSuperlegible.');
+  assert.match(msgOf(page, 'WPSuperlegible'), /^Installed in \d+ s\.$/);
+  assert.equal(page.elements.has('fx-c-do-WPSuperlegible-use'), false);
+  assert.equal(msgOf(page, 'WPMono'), '');
+});
+
+test('goes back to the built-in font through the file', async () => {
+  const h = makeHarness();
+  h.state.settings = { fontPointSize: 12, sdFontFamilyName: 'Lexend', showHiddenFiles: 1 };
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-use-builtin').onclick();
+  assert.deepEqual(h.state.settingsCalls, [], 'the built-in slot is never posted');
+  assert.equal(h.state.writes.length, 1);
+  // The key is dropped; the rest of the file stays as it was.
+  assert.deepEqual(JSON.parse(h.state.writes[0].data), { fontPointSize: 12, showHiddenFiles: 1 });
+  assert.equal(saidIn(page, 'builtin'), 'Built-in font. Restart the reader to apply.');
+  assert.match(page.getElementById('fx-r-actions-builtin').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.getElementById('fx-r-use-Lexend').tag, 'button');
+  assert.equal(page.getElementById('fx-c-state-Lexend').textContent, 'Installed: 12 · 14 pt');
+});
+
+test('says when both paths fail', async () => {
+  const h = makeHarness({ fail: { settingsGet: true, write: true } });
+  await open(h);
+  const page = h.page;
+  await page.getElementById('fx-r-use-WPCharter').onclick();
+  assert.equal(saidIn(page, 'WPCharter'), "Couldn't set the reading font (write failed).");
+  assert.equal(page.getElementById('fx-r-do-WPCharter-retry').textContent, 'Retry');
+  // Nothing changed.
+  assert.match(page.getElementById('fx-r-actions-Lexend').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  assert.equal(page.getElementById('fx-r-use-WPCharter').tag, 'button');
+  assert.equal(h.state.settings.sdFontFamilyName, 'Lexend');
+  // Retry, once the card takes a write again.
+  h.fail.write = false;
+  await page.getElementById('fx-r-do-WPCharter-retry').onclick();
+  assert.equal(saidIn(page, 'WPCharter'), 'Reading font: WPCharter. Restart the reader to apply.');
+  // A switch that fails changes nothing: the reading font's line stays.
+  h.fail.write = true;
+  await page.getElementById('fx-r-use-Lexend').onclick();
+  assert.equal(saidIn(page, 'Lexend'), "Couldn't set the reading font (write failed).");
+  assert.equal(saidIn(page, 'WPCharter'), 'Reading font: WPCharter. Restart the reader to apply.');
+  assert.match(page.getElementById('fx-r-actions-WPCharter').innerHTML, /^<span class="fx-reading">Reading font<\/span>/);
+  // A settings file that cannot be read is not written over.
+  const g = makeHarness({ fail: { settingsGet: true } });
+  await open(g);
+  g.fail.settingsFile = true;
+  await g.page.getElementById('fx-r-use-WPCharter').onclick();
+  assert.equal(saidIn(g.page, 'WPCharter'), "Couldn't set the reading font (cannot read settings (500)).");
+  assert.equal(g.state.writes.length, 0);
+});
+
 // --- Replace ---------------------------------------------------------------
 
 // 128 families on the reader, Andika among them.
